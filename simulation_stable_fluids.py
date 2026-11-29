@@ -25,6 +25,17 @@ parser.add_argument("--inflow_speed",  type=float, default=1.0)
 parser.add_argument("--speed_limit",   type=float, default=0.8)
 parser.add_argument("--dt_salt_base",  type=float, default=1.0)
 parser.add_argument("--save_every",    type=int,   default=50)
+parser.add_argument("--heightmap",     type=str,   default=None,
+                    help="Sable initial heightmaps/<res_x>/<nom>.npy (défaut : petits tas, comme avant)")
+parser.add_argument("--ground",        type=str,   default=None,
+                    help="Sol non érodable heightmaps/<res_x>/<nom>.npy ; sable masqué dessous (défaut : 0)")
+parser.add_argument("--domain_size",   type=float, default=10.0)
+parser.add_argument("--wind_only",     action="store_true",
+                    help="Pas d'érosion : vent seul (sauve vel_final.pt)")
+parser.add_argument("--inflow_sand_height", type=float, default=0.0,
+                    help="Sable imposé (Dirichlet) sur x-, y-, y+ ; papier Poppema : 2 en 128, 4 en 256")
+parser.add_argument("--start_erosion", type=int, default=30,
+                    help="Pas de début de l'érosion (papier Poppema : 100)")
 args = parser.parse_args()
 
 # -- Chemin vers windblown_sand-main ------------------------------------------
@@ -78,20 +89,25 @@ dtype  = torch.float32
 
 res_z              = 40
 inflow_speed       = args.inflow_speed
-inflow_sand_height = 0.0
+inflow_sand_height = args.inflow_sand_height
 speed_limit        = args.speed_limit
-domain_size        = 10
+domain_size        = args.domain_size
 dt_salt_base       = args.dt_salt_base
 max_dt             = 1.0
 
 total_steps         = args.steps
-start_erosion_frame = 30
+start_erosion_frame = total_steps + 1 if args.wind_only else args.start_erosion
 save_every          = args.save_every
 
 
 # -- Hauteurs initiales --------------------------------------------------------
+if args.heightmap is not None:
+    height_map = np.load(os.path.join(_HERE, "heightmaps", str(res_x), f"{args.heightmap}.npy")).astype(np.float32)
 sand_heights_np   = height_map.copy()
 ground_heights_np = np.zeros_like(sand_heights_np)
+if args.ground is not None:
+    ground_heights_np = np.load(os.path.join(_HERE, "heightmaps", str(res_x), f"{args.ground}.npy")).astype(np.float32)
+    sand_heights_np = sand_heights_np * (ground_heights_np <= 0)
 
 sand_heights   = torch.tensor(sand_heights_np,   dtype=dtype, device=device)
 ground_heights = torch.tensor(ground_heights_np, dtype=dtype, device=device)
@@ -289,5 +305,6 @@ for step in range(total_steps):
     time_handler.step()
 
 
+torch.save({"vel": vel.detach().cpu(), "sand": sand_heights.detach().cpu()}, os.path.join(out_dir, "vel_final.pt"))
 print("Simulation terminée.")
 print(f"Résultats sauvegardés dans : {out_dir}")
