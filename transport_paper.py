@@ -148,8 +148,34 @@ def _shadow(surface, ex, ey, n_steps, tan_lo=math.tan(math.radians(10)), tan_hi=
     return ((best - tan_lo) / (tan_hi - tan_lo)).clamp(0, 1)
 
 
+def _saturate(Qs, a, dim, periodic):
+    """
+    Longueur de saturation (Sauermann et al. 2001, Andreotti et al. 2002) : le flux met une
+    distance L_sat à rejoindre le flux saturé Q_s, Q + L_sat dQ/ds = Q_s le long du flux.
+    Schéma amont sur l'axe de la composante : (1 + a) Q_i = Q_s,i + a Q_amont, a = L_sat / dx,
+    résolu par itérations de Jacobi. Le flux amont n'est gardé que s'il va dans le même sens
+    (un point de séparation repart de 0). Bords ouverts : flux amont = flux saturé.
+    """
+    if periodic:                              # faces 0 et W identiques : on travaille sur 1..W
+        Qs = Qs.narrow(dim, 1, Qs.shape[dim] - 1)
+    n = Qs.shape[dim]
+    pos = Qs > 0
+    Q = Qs.clone()
+    for _ in range(int(math.ceil(6 * (1 + a)))):
+        if periodic:
+            prev, nxt = torch.roll(Q, 1, dim), torch.roll(Q, -1, dim)
+        else:
+            prev = torch.cat([Qs.narrow(dim, 0, 1), Q.narrow(dim, 0, n - 1)], dim)
+            nxt = torch.cat([Q.narrow(dim, 1, n - 1), Qs.narrow(dim, n - 1, 1)], dim)
+        up = torch.where(pos, prev.clamp(min=0), nxt.clamp(max=0))
+        Q = (Qs + a * up) / (1 + a)
+    if periodic:
+        Q = torch.cat([Q.narrow(dim, n - 1, 1), Q], dim)
+    return Q
+
+
 def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, periodic=False, slope_mu=0.0,
-                       slope_vector=False, shadow_cells=0, outflow_x=False):
+                       slope_vector=False, shadow_cells=0, outflow_x=False, sat_cells=0.0, ustar_t=0.0):
     """
     sand_heights, surface : paddés (H+2, W+2).
     Renvoie (sand_heights (H, W), div Q, out_xplus (H,)) où out_xplus est la hauteur
@@ -162,12 +188,22 @@ def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, period
     outflow_x (avec periodic) : le sable qui sort par x+ (ou x-) quitte le domaine au lieu de
     rentrer de l'autre côté ; rien n'entre en x (dune isolée, comme dans la thèse). y reste
     périodique. out_xplus renvoie alors le sable perdu par ligne (x+ et x-).
+    ustar_t > 0 : seuil de mise en mouvement (forme d'Owen 1964) : Q = k_s |u*|^2 u* (1 - u*_t^2/|u*|^2),
+    nul si |u*| < u*_t ; même unité que u* (u_t * v_real / 20).
+    sat_cells > 0 : longueur de saturation en cellules (voir _saturate), appliquée au flux
+    saturé avant la limitation Eq. 5.
     """
     (sx_x, sy_x, sz_x), (sx_y, sy_y, sz_y) = _shear_at_faces(wind2D, surface, v_real)
 
     # Eq. 2 : Q = k_s |u*|^2 u*  (composante horizontale sur chaque face)
     Qx = K_S * (sx_x ** 2 + sy_x ** 2 + sz_x ** 2) * sx_x      # (H, W+1)
     Qy = K_S * (sx_y ** 2 + sy_y ** 2 + sz_y ** 2) * sy_y      # (H+1, W)
+    if ustar_t > 0:
+        Qx = Qx * (1 - ustar_t ** 2 / (sx_x ** 2 + sy_x ** 2 + sz_x ** 2 + 1e-12)).clamp(min=0)
+        Qy = Qy * (1 - ustar_t ** 2 / (sx_y ** 2 + sy_y ** 2 + sz_y ** 2 + 1e-12)).clamp(min=0)
+    if ustar_t > 0 and not hasattr(erosion_deposition, "_ustar_logged"):
+        erosion_deposition._ustar_logged = True
+        print(f"  [transport] |u*| médian (faces x) = {torch.sqrt(sx_x ** 2 + sy_x ** 2 + sz_x ** 2).median().item():.4f}")
     if slope_mu > 0:
         (gx_x, gy_x), (gx_y, gy_y) = _slope_at_faces(surface)
         if slope_vector:
@@ -191,6 +227,9 @@ def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, period
         Sy = torch.cat([S[-1:], S, S[:1]], dim=0)
         Qx = Qx * torch.where(Qx > 0, Sx[:, :-1], Sx[:, 1:])
         Qy = Qy * torch.where(Qy > 0, Sy[:-1], Sy[1:])
+    if sat_cells > 0:
+        Qx = _saturate(Qx, sat_cells, 1, periodic)
+        Qy = _saturate(Qy, sat_cells, 0, periodic)
     if periodic:
         Qx = torch.cat([Qx[:, -1:], Qx[:, 1:]], dim=1)
         Qy = torch.cat([Qy[-1:], Qy[1:]], dim=0)

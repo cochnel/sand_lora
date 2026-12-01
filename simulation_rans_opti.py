@@ -93,6 +93,18 @@ parser.add_argument("--slope_mu",       type=float, default=0.0,
 parser.add_argument("--slope_vector",   action="store_true",
                     help="[paper, slope_mu > 0] Gravité sous forme vectorielle Q = q0 (e - grad h / mu) : aussi déviation "
                          "vers le bas des pentes latérales (au lieu de seulement Q (1 - grad h.e / mu))")
+parser.add_argument("--wind_angle",     type=float, default=0.0,
+                    help="[deformed, wind_bc inflow/profile] direction du vent entrant alternée entre "
+                         "+A et -A degrés tous les --wind_angle_period pas (vent de terrain variable) ; 0 = selon x")
+parser.add_argument("--wind_angle_period", type=int, default=250,
+                    help="nombre de pas entre deux changements de direction (--wind_angle)")
+parser.add_argument("--wind_angle_iter", type=int, default=100,
+                    help="itérations d'optimisation du vent à chaque changement de direction (--wind_angle)")
+parser.add_argument("--ustar_threshold", type=float, default=0.0,
+                    help="[paper] seuil de mise en mouvement u*_t (unités de u* du code), forme d'Owen "
+                         "Q = k_s |u*|^2 u* (1 - u*_t^2/|u*|^2) ; 0 = pas de seuil (défaut)")
+parser.add_argument("--sat_length",     type=float, default=0.0,
+                    help="[paper] longueur de saturation du flux (m) ; 0 = flux saturé partout (défaut)")
 parser.add_argument("--shadow_radius",  type=float, default=0.0,
                     help="[paper] Ombre de vent (Paris et al. 2019, Sec. 4.3) : rayon (m) de recherche en amont ; "
                          "pas d'érosion à l'abri d'un relief vu sous plus de 15° (linéaire entre 10° et 15°). 0 = désactivé")
@@ -112,12 +124,14 @@ parser.add_argument("--wind_bc",        type=str,   default="inflow", choices=["
                          "--sand_inflow periodic), pas d'entrée x- donc pas d'effet de bord | periodic_xy: idem, périodique aussi en y (comme le sable). "
                          "profile et top partent du profil linéaire au lieu d'un vent nul")
 # --- sable entrant au bord x- (entrée du vent) ---
-parser.add_argument("--sand_inflow",    type=str,   default="none", choices=["none", "recycle", "random", "periodic"],
+parser.add_argument("--sand_inflow",    type=str,   default="none", choices=["none", "recycle", "random", "periodic", "saturated"],
                     help="none: comme avant (la lib remet le sable à 0 sur les bords x-, y-, y+) | "
                          "recycle: le sable sorti en x+ revient en x- (même y) | "
                          "periodic: sable périodique en x et en y (domaine torique, transport ET avalanche), masse conservée | "
                          "random: apport aléatoire de sable en x-. "
-                         "Avec recycle/random, les bords y-, y+ sont libres et x- n'est plus effacé. Nécessite --transport paper")
+                         "saturated: flux entrant en x- = flux saturé du vent local (fantôme x- = colonne x = 0), "
+                         "pas d'érosion au bord d'entrée. "
+                         "Avec recycle/random/saturated, les bords y-, y+ sont libres et x- n'est plus effacé. Nécessite --transport paper")
 parser.add_argument("--sand_outflow",   action="store_true",
                     help="[paper, sand_inflow periodic] Le sable qui sort en x (x+ ou x-) quitte le domaine au lieu "
                          "de rentrer de l'autre côté (dune isolée, comme dans la thèse) ; y, vent et avalanche "
@@ -142,9 +156,26 @@ parser.add_argument("--mixing_absolute", action="store_true",
                          "(au lieu de la hauteur au-dessus de la surface de la colonne) : au-dessus d'un bâtiment "
                          "la viscosité reste celle de l'altitude du toit (turbulence venue de l'amont), pas celle "
                          "du ras du sol. Pensé pour un lit plat + obstacles (Poppema). Désactivé = comme avant")
+parser.add_argument("--mixing_wall", action="store_true",
+                    help="[mixing_z0, --ground] d de nu(d) = distance à la paroi la plus proche, sol OU mur de "
+                         "bâtiment (longueur de mélange de Prandtl), au lieu de la hauteur au-dessus de la colonne. "
+                         "Sans bâtiment rien ne change. Désactivé = comme avant")
+parser.add_argument("--wind_init_smooth", type=float, default=0.0,
+                    help="[wind_init_file] Lissage gaussien horizontal (écart-type en cellules) du vent lu, "
+                         "pour enlever les petits tourbillons d'un instantané Stable Fluids en gardant la "
+                         "recirculation autour des obstacles. 0 = comme avant")
+parser.add_argument("--wind_init_blend", type=float, default=0.0,
+                    help="[wind_init_file, deformed, --ground] Le vent lu n'est gardé qu'à moins de R cellules "
+                         "des obstacles et de leur sillage (transition jusqu'à 2R) ; ailleurs, vent d'équilibre "
+                         "de départ (comme sans fichier). 0 = comme avant (vent lu partout)")
+parser.add_argument("--wind_init_zscale", type=float, default=1.0,
+                    help="[deformed] hauteur d'une couche du vent lu (--wind_init_file), en cellules de la simulation "
+                         "(ex. 2 : vent calculé à 128 réutilisé à 256 avec --top 80)")
+parser.add_argument("--wind_init_wake", type=float, default=60.0,
+                    help="[wind_init_blend] Longueur (cellules) du sillage gardé derrière chaque obstacle, vers x+")
 parser.add_argument("--wind_init_file", type=str, default=None,
-                    help="[regular] Vent de départ lu dans un .pt (clé 'vel', forme (3, res_z+1, res+1, res+1)), "
-                         "ex. results/sand_height_1115/vel_final.pt (Stable Fluids). Défaut : comme avant")
+                    help="Vent de départ lu dans un .pt (clé 'vel', forme (3, res_z+1, res+1, res+1)), "
+                         "ex. results/sand_height_1115/vel_final.pt (Stable Fluids) ; en grille déformée, interpolé en z sur chaque colonne. Défaut : comme avant")
 parser.add_argument("--sand_inflow_rate", type=float, default=0.01,
                     help="[random] Hauteur moyenne (cellules) ajoutée par pas à chaque cellule de la colonne x-")
 args = parser.parse_args()
@@ -403,6 +434,9 @@ if args.resume:
 
 sand_heights   = torch.tensor(sand_heights_np,   dtype=dtype, device=device)
 ground_heights = torch.tensor(ground_heights_np, dtype=dtype, device=device)
+ground_wall = ground_heights.clone()          # [--mixing_wall] sol non érodable, non paddé
+if args.mixing_wall and (args.mixing_z0 <= 0 or args.grid != "deformed"):
+    parser.error("--mixing_wall nécessite --grid deformed --mixing_z0")
 
 v_xp    = 5.0
 dt_salt = dt_salt_base * (res_x / domain_size) ** 2
@@ -530,6 +564,8 @@ def pad_sand(sand_h, for_transport):
         de cellule réelle. Pour le transport, le fantôme x- vaut 0 (aucun sable ne vient de
         l'extérieur, seulement celui ajouté par --sand_inflow) ; pour l'avalanche il est
         libre aussi, sinon le sable de la colonne x = 0 s'écoulerait hors du domaine.
+    --sand_inflow saturated : idem, mais le fantôme x- reste libre aussi pour le transport :
+        le flux qui entre en x = 0 est celui que le vent y transporte (apport saturé).
     """
     if args.sand_inflow == "none":
         return height_bounds.pad_bounds_sand(sand_h, *hm_boundaries_conditions)
@@ -538,9 +574,32 @@ def pad_sand(sand_h, for_transport):
         h = torch.cat([sand_h[:, -1:], sand_h, sand_h[:, :1]], dim=1)
         return torch.cat([h[-1:], h, h[:1]], dim=0)
     h = torch.nn.functional.pad(sand_h[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
-    if for_transport:
+    if for_transport and args.sand_inflow != "saturated":
         h[:, 0] = 0.0
     return h
+
+
+# --wind_angle : direction courante du vent entrant (degrés), +A puis -A en alternance
+wind_angle_now = args.wind_angle
+if args.wind_angle and (not deformed or args.wind_bc not in ("inflow", "profile")):
+    parser.error("--wind_angle nécessite --grid deformed et --wind_bc inflow/profile")
+
+
+def rotate_wind(vel, delta):
+    """Tourne le vent horizontal (u, v) de delta (rad) : v interpolé aux faces u et u aux faces v
+    (moyenne des 4 voisins), pour repartir près du nouvel équilibre après un changement de direction."""
+    nz = res_z
+    u = vel[0, :nz, :res_x, :].clone()                                # (nz, ny, nx+1)
+    v = vel[1, :nz, :, :res_x].clone()                                # (nz, ny+1, nx)
+    vp = torch.nn.functional.pad(v, (1, 1), mode="replicate")
+    v_u = 0.25 * (vp[:, :-1, :-1] + vp[:, 1:, :-1] + vp[:, :-1, 1:] + vp[:, 1:, 1:])
+    up = torch.nn.functional.pad(u.transpose(1, 2), (1, 1), mode="replicate").transpose(1, 2)
+    u_v = 0.25 * (up[:, :-1, :-1] + up[:, 1:, :-1] + up[:, :-1, 1:] + up[:, 1:, 1:])
+    c, s = math.cos(delta), math.sin(delta)
+    vel = vel.clone()
+    vel[0, :nz, :res_x, :] = c * u - s * v_u
+    vel[1, :nz, :, :res_x] = s * u_v + c * v
+    return vel
 
 
 def make_grid(ground_h, sand_h):
@@ -550,6 +609,10 @@ def make_grid(ground_h, sand_h):
         # longueur de mélange : nu(d) = nu (d + z0) / l_ref, l_ref = demi-hauteur libre initiale (fixe)
         g.set_mixing_length(args.mixing_z0 / m, mixing_lref,
                             z_ref=float(height_map.mean()) if args.mixing_absolute else None)
+        if args.mixing_wall:
+            g.set_wall_distance(ground_wall)
+    if args.wind_angle:
+        g.set_angle(math.radians(wind_angle_now))
     return g
 
 
@@ -591,7 +654,56 @@ if args.wind_init_file is not None:
     _v = torch.load(args.wind_init_file, map_location="cpu")["vel"].to(device=device, dtype=dtype)
     if _v.shape != vel.shape:
         raise ValueError(f"--wind_init_file : forme {tuple(_v.shape)}, attendu {tuple(vel.shape)}")
-    vel = _v
+    if args.wind_init_smooth > 0:
+        # convolution normalisée par le masque fluide (vent non nul) : les obstacles (vent 0) ne
+        # ralentissent pas le fluide voisin ; les cellules solides restent à 0
+        _r = int(math.ceil(3 * args.wind_init_smooth))
+        _k = torch.exp(-0.5 * (torch.arange(-_r, _r + 1, device=device, dtype=dtype) / args.wind_init_smooth) ** 2)
+        _k = _k / _k.sum()
+
+        def _blur(A):                                            # A (N, H, W) : flou en H puis en W
+            A = torch.nn.functional.pad(A[:, None], (0, 0, _r, _r), mode="replicate")
+            A = torch.nn.functional.conv2d(A, _k.view(1, 1, -1, 1))
+            A = torch.nn.functional.pad(A, (_r, _r, 0, 0), mode="replicate")
+            return torch.nn.functional.conv2d(A, _k.view(1, 1, 1, -1))[:, 0]
+
+        _mask = (_v != 0).to(dtype)
+        for _c in range(3):
+            _v[_c] = torch.where(_mask[_c] > 0, _blur(_v[_c] * _mask[_c]) / _blur(_mask[_c]).clamp(min=1e-6), 0.0)
+        print(f"vent initial lissé (sigma = {args.wind_init_smooth} cellules)")
+    if deformed:
+        # vent d'une grille régulière (MAC, cellules de hauteur 1 depuis z = 0) -> grille déformée :
+        # mêmes positions (x, y) pour chaque composante, interpolation linéaire en z sur chaque colonne
+        def _interp_z(A, z0, Zt):
+            t = (Zt / args.wind_init_zscale - z0).clamp(0, A.shape[0] - 1)
+            k0 = t.floor().long().clamp(max=A.shape[0] - 2)
+            a = t - k0
+            return (1 - a) * A.gather(0, k0) + a * A.gather(0, k0 + 1)
+        _vel_eq = vel
+        vel = grid.zeros()
+        vel[0, :res_z, :res_x, :] = _interp_z(_v[0, :res_z, :res_x, :], 0.5, grid.P["u"][2])
+        vel[1, :res_z, :, :res_x] = _interp_z(_v[1, :res_z, :, :res_x], 0.5, grid.P["v"][2])
+        vel[2, :, :res_x, :res_x] = _interp_z(_v[2, :, :res_x, :res_x], 0.0, grid.P["w"][2])
+        if args.wind_init_blend > 0:
+            # vent lu gardé seulement autour des obstacles et dans leur sillage (bâtiment prolongé
+            # de --wind_init_wake cellules vers x+) ; ailleurs vent d'équilibre de départ (profil
+            # log / linéaire), transition linéaire de R à 2R cellules
+            from scipy.ndimage import distance_transform_edt
+            _zone = ground_heights_np > 0
+            for _s in range(1, int(args.wind_init_wake) + 1):
+                _zone[:, _s:] |= (ground_heights_np[:, :-_s] > 0)
+            _d = distance_transform_edt(~_zone)
+            _R = args.wind_init_blend
+            _wc = torch.as_tensor(np.clip(2.0 - _d / _R, 0.0, 1.0), dtype=dtype, device=device)  # (ny, nx)
+            _wp = torch.nn.functional.pad(_wc[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            _wu = 0.5 * (_wp[1:-1, :-1] + _wp[1:-1, 1:])                 # faces x (ny, nx+1)
+            _wv = 0.5 * (_wp[:-1, 1:-1] + _wp[1:, 1:-1])                 # faces y (ny+1, nx)
+            vel[0, :res_z, :res_x, :] = _wu * vel[0, :res_z, :res_x, :] + (1 - _wu) * _vel_eq[0, :res_z, :res_x, :]
+            vel[1, :res_z, :, :res_x] = _wv * vel[1, :res_z, :, :res_x] + (1 - _wv) * _vel_eq[1, :res_z, :, :res_x]
+            vel[2, :, :res_x, :res_x] = _wc * vel[2, :, :res_x, :res_x] + (1 - _wc) * _vel_eq[2, :, :res_x, :res_x]
+            print(f"vent lu gardé près des obstacles (R = {_R}, sillage {args.wind_init_wake} cellules)")
+    else:
+        vel = _v
     print(f"vent initial lu dans {args.wind_init_file}")
 
 os.makedirs(out_dir, exist_ok=True)
@@ -682,6 +794,8 @@ if resume_vel is not None:
     vel = resume_vel.to(device=device, dtype=dtype)
     print("Vent repris du checkpoint.\n")
 else:
+    if args.wind_angle:
+        vel = rotate_wind(vel, math.radians(wind_angle_now))   # départ déjà dans la direction du vent
     print(f"\nOptimisation initiale du vent RANS ({n_iter_init} it.)...")
     vel = reopti(vel, n_iter_init, save_every=args.save_every_opti, save_fn=_save_wind_opti)
     print("Vent initial prêt.\n")
@@ -693,6 +807,12 @@ else:
 sand_lost = resume_lost   # [--sand_outflow] sable sorti du domaine en x, cumulé
 for step in range(start_step, total_steps):
 
+    angle_switch = bool(args.wind_angle) and step > 0 and step % args.wind_angle_period == 0
+    if angle_switch:
+        vel = rotate_wind(vel, math.radians(-2 * wind_angle_now))
+        wind_angle_now = -wind_angle_now
+        print(f"  Step {step:4d} | direction du vent : {wind_angle_now:+.1f} deg")
+
     if deformed:
         # la grille suit le sable ; vel (indexé par couche au-dessus du sol) est réutilisé tel quel
         grid = make_grid(ground_heights[1:-1, 1:-1], sand_heights)
@@ -702,7 +822,9 @@ for step in range(start_step, total_steps):
             # le profil d'entrée suit la hauteur de sable de la colonne x = 0
             set_inflow_profile(ground_heights[1:-1, 1:-1], sand_heights)
 
-    if step % reopti_every == 0:
+    if angle_switch:
+        vel = reopti(vel, args.wind_angle_iter)
+    elif step % reopti_every == 0:
         vel = reopti(vel, n_iter_reopti)
 
     if step >= start_erosion_frame:
@@ -726,6 +848,7 @@ for step in range(start_step, total_steps):
                 sand_heights, wind2D, dt_salt, v_xp * args.ustar_scale, m, surface,
                 periodic=args.sand_inflow == "periodic", slope_mu=args.slope_mu, slope_vector=args.slope_vector,
                 shadow_cells=int(round(args.shadow_radius / m)), outflow_x=args.sand_outflow,
+                sat_cells=args.sat_length / m, ustar_t=args.ustar_threshold,
             )
             if args.sand_outflow:
                 sand_lost += out_xplus.sum().item()

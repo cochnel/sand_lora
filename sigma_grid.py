@@ -149,6 +149,7 @@ class SigmaGrid:
         self.inflow = self.u_in is not None
         self.wind_bc = wind_bc
         self._sigma_u = sigma_u
+        self.sin_a = 0.0                      # set_angle : direction du vent entrant (0 = selon x)
 
         # hauteurs aux coins (moyenne des 4 cellules voisines)
         hp = F.pad(heights[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
@@ -204,6 +205,14 @@ class SigmaGrid:
         vel[0, :self.nz] = self.U * self._sigma_u[:, None, None]
         return vel
 
+    def set_angle(self, theta):
+        """
+        Option (désactivée par défaut, wind_bc inflow/profile) : vent entrant tourné de theta (rad)
+        dans le plan horizontal, vers y+ si theta > 0 : en x- u = u_in cos theta, v = u_in sin theta,
+        au plafond (U cos theta, U sin theta). Les bords y restent libres.
+        """
+        self.cos_a, self.sin_a = math.cos(theta), math.sin(theta)
+
     def unpack(self, vel):
         """vel (3, nz+1, ny+1, nx+1) -> u, v, w avec les valeurs imposées aux bords."""
         nz, ny, nx = self.nz, self.ny, self.nx
@@ -211,7 +220,8 @@ class SigmaGrid:
         if self.periodic_x:
             u = torch.cat([u[..., :-1], u[..., :1]], -1)                      # face x+ = face x-
         elif self.inflow:
-            u = torch.cat([self.u_in.expand_as(u[..., :1]), u[..., 1:]], -1)  # x- : vent entrant
+            u_in = self.u_in * self.cos_a if self.sin_a else self.u_in
+            u = torch.cat([u_in.expand_as(u[..., :1]), u[..., 1:]], -1)  # x- : vent entrant
         v = vel[1, :nz, :, :nx]
         if self.periodic_y:
             v = torch.cat([v[:, :-1], v[:, :1]], 1)                          # face y+ = face y-
@@ -242,15 +252,20 @@ class SigmaGrid:
             return u, v, w
         u_xm = self.u_in.expand_as(u[..., :1]) if self.inflow else u[..., :1]
         v_xm = -v[..., :1] if self.inflow else v[..., :1]
+        if self.inflow and self.sin_a:
+            # vent entrant tourné (set_angle) : v imposé en x- (fantôme miroir autour de u_in sin a)
+            u_xm = u_xm * self.cos_a
+            v_xm = 2 * self.u_in * self.sin_a - v[..., :1]
         w_xm = -w[..., :1] if self.inflow else w[..., :1]
         # u : x- (voir ci-dessus), x+ libre | y libre | sol miroir (0 au sol), plafond miroir (U)
         u = torch.cat([u_xm, u, u[..., -1:]], 2)
         u = torch.cat([u[:, :1], u, u[:, -1:]], 1)
-        u = torch.cat([-u[:1], u, 2 * U - u[-1:]], 0)
-        # v : x- (voir ci-dessus), x+ libre | y libre | sol et plafond miroir (0)
+        U_top, V_top = (U * self.cos_a, U * self.sin_a) if self.sin_a else (U, 0.0)
+        u = torch.cat([-u[:1], u, 2 * U_top - u[-1:]], 0)
+        # v : x- (voir ci-dessus), x+ libre | y libre | sol miroir (0), plafond miroir (0 ou U sin a)
         v = torch.cat([v_xm, v, v[..., -1:]], 2)
         v = torch.cat([v[:, :1], v, v[:, -1:]], 1)
-        v = torch.cat([-v[:1], v, -v[-1:]], 0)
+        v = torch.cat([-v[:1], v, 2 * V_top - v[-1:]], 0)
         # w : x- (voir ci-dessus), x+ libre | y libre | w = 0 sur les faces sol/plafond, fantômes antisymétriques
         w = torch.cat([w_xm, w, w[..., -1:]], 2)
         w = torch.cat([w[:, :1], w, w[:, -1:]], 1)
@@ -294,7 +309,45 @@ class SigmaGrid:
     def _nu_weight(self, Dmid):
         return (Dmid.clamp(min=0) + self.mix_z0) / self.mix_lref
 
-    def _visc_component(self, A, Z, T, real_z_only, volume_weight):
+    def set_wall_distance(self, ground):
+        """
+        Option (désactivée par défaut, avec set_mixing_length) : la distance d de nu(d) devient la
+        distance à la paroi la plus proche, sol ou bâtiment, au lieu de la hauteur au-dessus de la
+        colonne : d = min(Z - sol, sqrt(dh^2 + max(Z - H_b, 0)^2)), dh = distance horizontale au
+        bâtiment le plus proche, H_b sa hauteur. ground (ny, nx) : sol non érodable (0 hors bâtiments).
+        Sans bâtiment, rien ne change.
+        """
+        import numpy as np
+        from scipy.ndimage import distance_transform_edt
+        g = ground.detach().cpu().numpy()
+        solid = g > 0
+        self.wall = None
+        if not solid.any():
+            return
+        f = 2                                                        # grille 2x plus fine
+        sf = np.repeat(np.repeat(solid, f, 0), f, 1)
+        gf = np.repeat(np.repeat(g, f, 0), f, 1)
+        dist, (iy, ix) = distance_transform_edt(~sf, return_indices=True)
+        dist = np.maximum(dist - 0.5, 0) / f                          # au bord du bâtiment, en cellules
+        dh = torch.as_tensor(dist, dtype=self.Zn.dtype, device=self.Zn.device)
+        hb = torch.as_tensor(gf[iy, ix], dtype=self.Zn.dtype, device=self.Zn.device)
+        ny, nx = g.shape
+
+        def sample(nyp, nxp, oy, ox, ny_real, nx_real):
+            # points paddés : indice p -> point réel p - 1 (fantômes = bord), position + décalage
+            y = (torch.arange(nyp, device=dh.device) - 1).clamp(0, ny_real - 1).to(dh.dtype) + oy
+            x = (torch.arange(nxp, device=dh.device) - 1).clamp(0, nx_real - 1).to(dh.dtype) + ox
+            fy = (y * f).long().clamp(0, f * ny - 1)[:, None]
+            fx = (x * f).long().clamp(0, f * nx - 1)[None, :]
+            return dh[fy, fx], hb[fy, fx]
+
+        self.wall = {
+            "u": sample(self.Zu_p.shape[1], self.Zu_p.shape[2], 0.5, 0.0, ny, nx + 1),
+            "v": sample(self.Zv_p.shape[1], self.Zv_p.shape[2], 0.0, 0.5, ny + 1, nx),
+            "w": sample(self.Zw_p.shape[1], self.Zw_p.shape[2], 0.5, 0.5, ny, nx),
+        }
+
+    def _visc_component(self, A, Z, T, real_z_only, volume_weight, comp=None):
         Az = _ddz_points(A, Z)
 
         sx = (slice(1, -1), slice(1, -1), slice(None))
@@ -311,6 +364,9 @@ class SigmaGrid:
             # hauteur au-dessus du sable : u, v à (k+1/2)T (real_z_only=False), w à kT (True)
             ground = Z[1:2] if real_z_only else Z[1:2] - 0.5 * (Z[2:3] - Z[1:2])
             D = Z - ground if getattr(self, "mix_zref", None) is None else Z - self.mix_zref
+            if getattr(self, "wall", None) is not None and comp is not None:
+                dh, hb = self.wall[comp]
+                D = torch.minimum(D, torch.sqrt(dh ** 2 + (Z - hb).clamp(min=0) ** 2))
             wx = self._nu_weight(_avg(D[sx], 2))
             wy = self._nu_weight(_avg(D[sy], 1))
             wz = self._nu_weight(_avg(D[sz], 0))
@@ -338,9 +394,9 @@ class SigmaGrid:
 
     def energy(self, u_p, v_p, w_p, nu, lambda_p, volume_weight=False):
         """E_visc + E_press (l'advection est ajoutée comme gradient)."""
-        E_V = (self._visc_component(u_p, self.Zu_p, self.Tu_p, False, volume_weight)
-               + self._visc_component(v_p, self.Zv_p, self.Tv_p, False, volume_weight)
-               + self._visc_component(w_p, self.Zw_p, self.Tw_p, True, volume_weight))
+        E_V = (self._visc_component(u_p, self.Zu_p, self.Tu_p, False, volume_weight, "u")
+               + self._visc_component(v_p, self.Zv_p, self.Tv_p, False, volume_weight, "v")
+               + self._visc_component(w_p, self.Zw_p, self.Tw_p, True, volume_weight, "w"))
         E_V = (nu / 2.0) * E_V
 
         div = self.divergence(u_p, v_p, w_p)
