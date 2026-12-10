@@ -69,10 +69,16 @@ parser.add_argument("--mixing_prandtl", action="store_true",
                          "arbitraire l_ref = H/2. Désactivé = comme avant")
 parser.add_argument("--domain_size",    type=float, default=10.0,
                     help="Côté du domaine (m). Défaut 10 m (comme avant) ; plus grand pour une barchane isolée")
+parser.add_argument("--res_z",          type=int,   default=40,
+                    help="Nombre de cellules verticales de la grille de vent (défaut 40). Avec --top, garde la même "
+                         "taille de cellule verticale : ex. --top 80 --res_z 80.")
 parser.add_argument("--top",            type=float, default=None,
                     help="[deformed] Altitude du plafond de la grille (défaut: res_z)")
 parser.add_argument("--wind_height",    type=float, default=1.0,
                     help="[deformed] Hauteur au-dessus du sable où le vent est lu pour l'érosion")
+parser.add_argument("--z_stretch",      type=float, default=1.0,
+                    help="[deformed] Couches verticales géométriques : chaque couche z_stretch fois plus épaisse "
+                         "que celle du dessous (1 = régulières, défaut). Nécessite --volume_weight.")
 parser.add_argument("--volume_weight",  action="store_true",
                     help="[deformed] Pondère chaque terme par le volume de sa cellule (absent de la thèse)")
 # --- choix de la loi de transport du sable ---
@@ -105,6 +111,9 @@ parser.add_argument("--ustar_threshold", type=float, default=0.0,
                          "Q = k_s |u*|^2 u* (1 - u*_t^2/|u*|^2) ; 0 = pas de seuil (défaut)")
 parser.add_argument("--sat_length",     type=float, default=0.0,
                     help="[paper] longueur de saturation du flux (m) ; 0 = flux saturé partout (défaut)")
+parser.add_argument("--sat_free_radius", type=float, default=0.0,
+                    help="[--sat_length] pas de longueur de saturation à moins de R m des obstacles (--ground), "
+                         "transition linéaire jusqu'à 2R (érosion directe par le tourbillon contre le mur)")
 parser.add_argument("--shadow_radius",  type=float, default=0.0,
                     help="[paper] Ombre de vent (Paris et al. 2019, Sec. 4.3) : rayon (m) de recherche en amont ; "
                          "pas d'érosion à l'abri d'un relief vu sous plus de 15° (linéaire entre 10° et 15°). 0 = désactivé")
@@ -375,7 +384,7 @@ if args.heightmap is not None:
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype  = torch.float32
 
-res_z              = 40
+res_z              = args.res_z
 inflow_speed       = args.inflow_speed
 inflow_sand_height = args.inflow_sand_height
 if inflow_sand_height != 0.0 and args.sand_inflow != "none":
@@ -414,7 +423,8 @@ if args.resume:
     with open(os.path.join(out_dir, "params.json")) as _f:
         _saved = json.load(_f)
     _diff = {k: (_saved.get(k), v) for k, v in vars(args).items()
-             if k not in ("steps", "resume") and _saved.get(k) != v and not (v in (0.0, False, None) and k not in _saved)}
+             if k not in ("steps", "resume") and _saved.get(k) != v
+             and not (k not in _saved and v == parser.get_default(k))}   # option ajoutée depuis, à sa valeur par défaut
     if _diff:
         parser.error(f"--resume : paramètres différents de {out_dir}/params.json (sauvé, actuel) : {_diff}")
     _ckpt_path = os.path.join(out_dir, "checkpoint.pt")
@@ -435,6 +445,12 @@ if args.resume:
 sand_heights   = torch.tensor(sand_heights_np,   dtype=dtype, device=device)
 ground_heights = torch.tensor(ground_heights_np, dtype=dtype, device=device)
 ground_wall = ground_heights.clone()          # [--mixing_wall] sol non érodable, non paddé
+if args.z_stretch != 1.0 and (args.grid != "deformed" or not args.volume_weight):
+    parser.error("--z_stretch nécessite --grid deformed et --volume_weight")
+if args.z_stretch != 1.0:
+    _r, _H = args.z_stretch, (args.top if args.top is not None else res_z) - float(height_map.mean())
+    print(f"z_stretch = {_r} : couche du bas {_H * (_r - 1) / (_r ** res_z - 1) * domain_size / res_x:.4f} m, "
+          f"du haut {_H * (_r - 1) * _r ** (res_z - 1) / (_r ** res_z - 1) * domain_size / res_x:.4f} m")
 if args.mixing_wall and (args.mixing_z0 <= 0 or args.grid != "deformed"):
     parser.error("--mixing_wall nécessite --grid deformed --mixing_z0")
 
@@ -602,9 +618,19 @@ def rotate_wind(vel, delta):
     return vel
 
 
+# --sat_length (m) -> cellules, champ si --sat_free_radius (nul près des obstacles)
+sat_field = args.sat_length / m
+if args.sat_free_radius > 0 and args.sat_length > 0 and (ground_heights_np > 0).any():
+    from scipy.ndimage import distance_transform_edt
+    _d = distance_transform_edt(~(ground_heights_np > 0))
+    _R = args.sat_free_radius / m
+    sat_field = torch.as_tensor(sat_field * np.clip(_d / _R - 1.0, 0.0, 1.0), dtype=dtype, device=device)
+    print(f"longueur de saturation coupée à moins de {_R:.1f} cellules des obstacles")
+
+
 def make_grid(ground_h, sand_h):
     """[deformed] Grille qui épouse ground_h + sand_h (non paddés)."""
-    g = SigmaGrid(ground_h + sand_h, res_z, top, inflow_speed, args.wind_bc)
+    g = SigmaGrid(ground_h + sand_h, res_z, top, inflow_speed, args.wind_bc, stretch=args.z_stretch)
     if args.mixing_z0 > 0:
         # longueur de mélange : nu(d) = nu (d + z0) / l_ref, l_ref = demi-hauteur libre initiale (fixe)
         g.set_mixing_length(args.mixing_z0 / m, mixing_lref,
@@ -721,7 +747,7 @@ def plot_xz_deformed(vel_, grid_, title, path, sand_np=None):
     Zc = Zc[:, y_mid].cpu().numpy()
 
     x_arr = np.arange(res_x, dtype=np.float32) + 0.5
-    z_arr = np.linspace(0, top, 2 * res_z, dtype=np.float32)
+    z_arr = np.linspace(0, top, 2 * res_z)
     vx = np.full((z_arr.size, res_x), np.nan, dtype=np.float32)
     vz = np.full_like(vx, np.nan)
     for i in range(res_x):
@@ -848,7 +874,7 @@ for step in range(start_step, total_steps):
                 sand_heights, wind2D, dt_salt, v_xp * args.ustar_scale, m, surface,
                 periodic=args.sand_inflow == "periodic", slope_mu=args.slope_mu, slope_vector=args.slope_vector,
                 shadow_cells=int(round(args.shadow_radius / m)), outflow_x=args.sand_outflow,
-                sat_cells=args.sat_length / m, ustar_t=args.ustar_threshold,
+                sat_cells=sat_field, ustar_t=args.ustar_threshold,
             )
             if args.sand_outflow:
                 sand_lost += out_xplus.sum().item()

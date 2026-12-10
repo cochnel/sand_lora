@@ -156,12 +156,15 @@ def _saturate(Qs, a, dim, periodic):
     résolu par itérations de Jacobi. Le flux amont n'est gardé que s'il va dans le même sens
     (un point de séparation repart de 0). Bords ouverts : flux amont = flux saturé.
     """
+    a_max = float(a.max()) if torch.is_tensor(a) else a
     if periodic:                              # faces 0 et W identiques : on travaille sur 1..W
         Qs = Qs.narrow(dim, 1, Qs.shape[dim] - 1)
+        if torch.is_tensor(a):
+            a = a.narrow(dim, 1, a.shape[dim] - 1)
     n = Qs.shape[dim]
     pos = Qs > 0
     Q = Qs.clone()
-    for _ in range(int(math.ceil(6 * (1 + a)))):
+    for _ in range(int(math.ceil(6 * (1 + a_max)))):
         if periodic:
             prev, nxt = torch.roll(Q, 1, dim), torch.roll(Q, -1, dim)
         else:
@@ -191,7 +194,7 @@ def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, period
     ustar_t > 0 : seuil de mise en mouvement (forme d'Owen 1964) : Q = k_s |u*|^2 u* (1 - u*_t^2/|u*|^2),
     nul si |u*| < u*_t ; même unité que u* (u_t * v_real / 20).
     sat_cells > 0 : longueur de saturation en cellules (voir _saturate), appliquée au flux
-    saturé avant la limitation Eq. 5.
+    saturé avant la limitation Eq. 5. Peut être un champ (H, W) aux centres des cellules.
     """
     (sx_x, sy_x, sz_x), (sx_y, sy_y, sz_y) = _shear_at_faces(wind2D, surface, v_real)
 
@@ -227,9 +230,14 @@ def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, period
         Sy = torch.cat([S[-1:], S, S[:1]], dim=0)
         Qx = Qx * torch.where(Qx > 0, Sx[:, :-1], Sx[:, 1:])
         Qy = Qy * torch.where(Qy > 0, Sy[:-1], Sy[1:])
-    if sat_cells > 0:
-        Qx = _saturate(Qx, sat_cells, 1, periodic)
-        Qy = _saturate(Qy, sat_cells, 0, periodic)
+    if torch.is_tensor(sat_cells) or sat_cells > 0:
+        a_x, a_y = sat_cells, sat_cells
+        if torch.is_tensor(sat_cells):          # champ aux centres -> faces (moyenne des 2 voisins)
+            ap = torch.nn.functional.pad(sat_cells[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            a_x = 0.5 * (ap[1:-1, :-1] + ap[1:-1, 1:])
+            a_y = 0.5 * (ap[:-1, 1:-1] + ap[1:, 1:-1])
+        Qx = _saturate(Qx, a_x, 1, periodic)
+        Qy = _saturate(Qy, a_y, 0, periodic)
     if periodic:
         Qx = torch.cat([Qx[:, -1:], Qx[:, 1:]], dim=1)
         Qy = torch.cat([Qy[-1:], Qy[1:]], dim=0)

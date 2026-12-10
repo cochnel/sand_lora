@@ -148,6 +148,115 @@ def streaks_cells(res, bed=5.0, amplitude=3.0, corr_x=16.0, corr_y=None, seed=0)
     return np.clip(bed + amplitude * n, 0.5, None).astype(np.float32)
 
 
+def flat_smooth_long(res, corr_x=16.0, corr_y=64.0, amplitude=0.3, seed=0):
+    """Comme flat_smooth (lit 5, bruit ±0.3) mais bruit allongé perpendiculairement au vent : corrélation
+    16 cellules en x, 64 en y (moitié du domaine) à res 128 -> favorise des crêtes sur toute la largeur."""
+    s = res / 128
+    rng = np.random.default_rng(seed)
+    white = rng.standard_normal((res, res))
+    kx, ky = np.meshgrid(np.fft.fftfreq(res), np.fft.fftfreq(res))
+    filt = np.exp(-2 * np.pi ** 2 * ((0.5 * corr_x * s) ** 2 * kx ** 2 + (0.5 * corr_y * s) ** 2 * ky ** 2))
+    n = np.real(np.fft.ifft2(np.fft.fft2(white) * filt))
+    n = (n - n.mean()) / np.abs(n - n.mean()).max()
+    return (5.0 * s + amplitude * s * n).astype(np.float32)
+
+
+def flat_smooth_long_b(res):
+    """Variante de flat_smooth_long : bruit plus court (12 x 48 cellules), autre tirage."""
+    return flat_smooth_long(res, corr_x=12.0, corr_y=48.0, seed=1)
+
+
+def flat_smooth_long_c(res):
+    """Variante de flat_smooth_long : bruit plus long (20 x 96 cellules), un peu plus fort (±0.4), autre tirage."""
+    return flat_smooth_long(res, corr_x=20.0, corr_y=96.0, amplitude=0.4, seed=2)
+
+def flat_smooth_long_d(res):
+    """Comme flat_smooth_long (16 x 64 cellules, ±0.3), seul le tirage change."""
+    return flat_smooth_long(res, seed=3)
+
+
+
+
+
+def thin_smooth(res):
+    """Peu de sable : lit de 1.5 cellule (au lieu de 5) + le bruit lisse de flat_smooth (±0.3, 16 cellules)."""
+    return flat(res, bed=1.5, amplitude=0.3, correlation=16.0)
+
+
+def _pile(res, cx, cy, peak, sigma):
+    s = res / 128
+    x, y = np.meshgrid(np.arange(res, dtype=np.float32), np.arange(res, dtype=np.float32))
+    return peak * s * np.exp(-((x - cx * s) ** 2 + (y - cy * s) ** 2) / (2 * (sigma * s) ** 2))
+
+
+def two_piles(res):
+    """Deux tas côte à côte (même x = 40) : gaussian (pic 20, sigma 12) en y = 36,
+    gaussian_small (pic 10, sigma 6) en y = 100. Pour comparer les vitesses (~ 1/hauteur)."""
+    return (_pile(res, 40, 36, 20.0, 12.0) + _pile(res, 40, 100, 10.0, 6.0)).astype(np.float32)
+
+
+def collision(res):
+    """Petit tas (pic 8, sigma 5) en x = 16 face au vent d'un grand (gaussian, pic 20, sigma 12) en x = 52, même y."""
+    return (_pile(res, 52, 64, 20.0, 12.0) + _pile(res, 16, 64, 8.0, 5.0)).astype(np.float32)
+
+
+def sine_l16(res):
+    """Crêtes droites 2x trop serrées (lambda 16, A 3 : même pente max ~30° que sine_dunes), hauteur moyenne 5,
+    + bruit lisse de flat_smooth pour casser la symétrie en y."""
+    return (sine_dunes(res, wavelength=16.0, amplitude=3.0, bed=3.5)
+            + flat(res, bed=0.0, amplitude=0.3, correlation=16.0)).astype(np.float32)
+
+
+def sine_l64(res):
+    """Crêtes droites 2x trop espacées (lambda 64, A 9.4, pente max ~25°), hauteur moyenne 5, + bruit lisse."""
+    return (sine_dunes(res, wavelength=64.0, amplitude=9.4, bed=0.3)
+            + flat(res, bed=0.0, amplitude=0.3, correlation=16.0)).astype(np.float32)
+
+
+def phys_long(res, domain=20.0, bed=0.78125, amplitude=0.046875, corr_x=2.5, corr_y=10.0, seed=0):
+    """Comme flat_smooth_long mais en mètres (hauteurs rendues en cellules de taille domain/res) :
+    lit 0.78 m, bruit ±0.047 m, corrélation 2.5 m (x) x 10 m (y). Même sable par m² quel que soit le domaine."""
+    dx = domain / res
+    rng = np.random.default_rng(seed)
+    white = rng.standard_normal((res, res))
+    kx, ky = np.meshgrid(np.fft.fftfreq(res, d=dx), np.fft.fftfreq(res, d=dx))
+    filt = np.exp(-2 * np.pi ** 2 * ((0.5 * corr_x) ** 2 * kx ** 2 + (0.5 * corr_y) ** 2 * ky ** 2))
+    n = np.real(np.fft.ifft2(np.fft.fft2(white) * filt))
+    n = (n - n.mean()) / np.abs(n - n.mean()).max()
+    return ((bed + amplitude * n) / dx).astype(np.float32)
+
+
+def fourier_resample(h_cells, res_from, res_to):
+    """Ré-échantillonne une carte périodique lisse (même champ physique) de res_from à res_to ; hauteurs en
+    cellules, donc x res_to/res_from."""
+    F = np.fft.fftshift(np.fft.fft2(h_cells))
+    out = np.zeros((res_to, res_to), complex); a, b = res_from, res_to
+    if b > a: out[(b - a) // 2:(b + a) // 2, (b - a) // 2:(b + a) // 2] = F
+    else: out = F[(a - b) // 2:(a + b) // 2, (a - b) // 2:(a + b) // 2]
+    h = np.real(np.fft.ifft2(np.fft.ifftshift(out))) * (b / a) ** 2
+    return (h * b / a).astype(np.float32)
+
+
+def multimode(res, domain=20.0, bed=0.78125, amp=0.005, kmax=24, seed=0):
+    """Test de stabilité linéaire : lit plat + somme de sinus en x (modes k = 1..kmax du domaine, longueur
+    d'onde domain/k), amplitude amp (m) chacun, phases aléatoires, uniforme en y. Hauteurs en cellules."""
+    dx = domain / res; x = np.arange(res) * dx
+    ph = np.random.default_rng(seed).uniform(0, 2 * np.pi, kmax)
+    prof = bed + amp * sum(np.sin(2 * np.pi * k * x / domain + ph[k - 1]) for k in range(1, kmax + 1))
+    return np.tile((prof / dx)[None, :], (res, 1)).astype(np.float32)
+
+
+def supply_05(res):
+    """Peu de sable : lit 0.5 cellule + bruit lisse isotrope ±0.3 (comme thin_smooth)."""
+    return np.maximum(flat(res, bed=0.5, amplitude=0.3, correlation=16.0), 0).astype(np.float32)
+
+
+def supply_1(res):
+    return flat(res, bed=1.0, amplitude=0.3, correlation=16.0)
+
+
+def supply_3(res):
+    return flat(res, bed=3.0, amplitude=0.3, correlation=16.0)
 def layer_2(res):
     """Couche uniforme de 2 cellules à res 128 (two_128 / four_256 du papier windblown_sand, Poppema)."""
     return np.full((res, res), 2.0 * res / 128, dtype=np.float32)
@@ -168,7 +277,8 @@ def poppema_g_0_67(res):
 
 HEIGHTMAPS = {"gaussian": gaussian, "mounds": mounds, "sine_dunes": sine_dunes, "noise": noise, "flat": flat,
               "flat_smooth": flat_smooth, "gaussian_small": gaussian_small, "flat_smooth_thick": flat_smooth_thick,
-              "sine_dunes_noisy": sine_dunes_noisy, "layer_2": layer_2, "poppema_g_0_67": poppema_g_0_67}
+              "sine_dunes_noisy": sine_dunes_noisy, "flat_smooth_long": flat_smooth_long,
+              "flat_smooth_long_b": flat_smooth_long_b, "flat_smooth_long_c": flat_smooth_long_c, "flat_smooth_long_d": flat_smooth_long_d, "thin_smooth": thin_smooth, "two_piles": two_piles, "collision": collision, "sine_l16": sine_l16, "sine_l64": sine_l64, "layer_2": layer_2, "poppema_g_0_67": poppema_g_0_67}
 
 
 def save_png(h, name, path):

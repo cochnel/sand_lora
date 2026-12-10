@@ -115,7 +115,7 @@ def _pad_Z(Z, periodic_x=None, periodic_y=None):
 # ---------------------------------------------------------------------------
 class SigmaGrid:
 
-    def __init__(self, heights, res_z, top, inflow_speed, wind_bc="inflow"):
+    def __init__(self, heights, res_z, top, inflow_speed, wind_bc="inflow", stretch=1.0):
         """
         heights : (ny, nx) hauteur totale (sol + sable) aux centres des cellules
         res_z   : nombre de couches nz
@@ -126,6 +126,9 @@ class SigmaGrid:
                   "top"     = vent imposé seulement au plafond, x- libre comme x+
                   "periodic" = vent imposé seulement au plafond (entraînement par le haut), domaine
                               périodique en x (face x+ = face x-) : cohérent avec --sand_inflow periodic
+        stretch : [option, 1 = couches régulières] couches géométriques, chaque couche `stretch` fois
+                  plus épaisse que celle du dessous : sigma_k = (r^k - 1) / (r^nz - 1). À utiliser
+                  avec volume_weight (sinon l'énergie sur-pondère les couches fines).
         """
         if heights.max().item() >= top:
             raise ValueError(f"terrain ({heights.max().item():.2f}) au-dessus du plafond ({top})")
@@ -135,11 +138,21 @@ class SigmaGrid:
             raise ValueError(f"wind_bc inconnu : {wind_bc}")
 
         self.nz = res_z
+        self.stretch = float(stretch)
         self.ny, self.nx = heights.shape
+        dev, dt_ = heights.device, heights.dtype
+        if self.stretch != 1.0:
+            r = self.stretch
+            s_nodes = (r ** torch.arange(res_z + 1, device=dev, dtype=dt_) - 1) / (r ** res_z - 1)
+        else:
+            s_nodes = torch.linspace(0, 1, res_z + 1, device=dev, dtype=dt_)
+        self.s_nodes = s_nodes
         self.top = top
         self.U = inflow_speed
         # u imposé sur la face x- (None = libre) ; couche k de u à sigma = (k + 1/2) / nz
         sigma_u = (torch.arange(res_z, device=heights.device, dtype=heights.dtype) + 0.5) / res_z
+        if self.stretch != 1.0:
+            sigma_u = 0.5 * (s_nodes[:-1] + s_nodes[1:])
         if wind_bc == "inflow":
             self.u_in = torch.full((res_z, 1, 1), inflow_speed, device=heights.device, dtype=heights.dtype)
         elif wind_bc == "profile":
@@ -159,7 +172,7 @@ class SigmaGrid:
             hp[0, :], hp[-1, :] = hp[-2, :], hp[1, :]                  # coins y repliés
         hp = hp
         h_nodes = 0.25 * (hp[:-1, :-1] + hp[1:, :-1] + hp[:-1, 1:] + hp[1:, 1:])
-        s = torch.linspace(0, 1, res_z + 1, device=heights.device, dtype=heights.dtype)[:, None, None]
+        s = s_nodes[:, None, None]
         self.h_nodes = h_nodes                                         # (ny+1, nx+1)
         self.Zn = h_nodes + s * (top - h_nodes)                       # (nz+1, ny+1, nx+1)
 
@@ -174,6 +187,14 @@ class SigmaGrid:
         self.Zu_p = _pad_Z(Zu, "face" if px else None, "cell" if py else None)
         self.Zv_p = _pad_Z(Zv, "cell" if px else None, "face" if py else None)
         self.Zw_p = _pad_Z(Zw, "cell" if px else None, "cell" if py else None)
+        if self.stretch != 1.0:
+            # fantômes de u, v : miroir exact autour du sol et du plafond (l'extrapolation linéaire
+            # ne l'est que pour des couches régulières) ; w (faces) : l'extrapolation est déjà le miroir
+            for name in ("Zu_p", "Zv_p"):
+                Z = getattr(self, name).clone()
+                Z[0] = 2 * self._ground_below(Z) - Z[1]
+                Z[-1] = 2 * top - Z[-2]
+                setattr(self, name, Z)
 
         # épaisseur locale des couches aux points (pour la pondération par volume)
         self.Tu_p = _mid_to_points(torch.diff(self.Zu_p, dim=0), 0)
@@ -191,6 +212,26 @@ class SigmaGrid:
             "v": (*xy(ny + 1, nx, 0.0, 0.5), Zv),
             "w": (*xy(ny, nx, 0.5, 0.5), Zw),
         }
+
+    def _ground_below(self, Z_p, faces=False):
+        """[stretch] Altitude du sol sous chaque colonne d'un tableau Z paddé (centres u, v ou faces w)."""
+        if faces:
+            return Z_p[1]
+        sc0 = self._sigma_u[0]
+        return (Z_p[1] - sc0 * self.top) / (1 - sc0)
+
+    def _p_of_sigma(self, sig, faces):
+        """[stretch] Indice paddé continu (fantôme = 0) du point de coordonnée sigma, linéaire en
+        sigma (donc en z) entre deux points : centres (u, v) ou faces (w), fantômes miroirs."""
+        s = self.s_nodes
+        if faces:
+            sp = torch.cat([-s[1:2], s, 2 - s[-2:-1]])
+        else:
+            c = self._sigma_u
+            sp = torch.cat([-c[:1], c, 2 - c[-1:]])
+        sig = sig.clamp(sp[0].item(), sp[-1].item())
+        i = (torch.searchsorted(sp, sig.contiguous()) - 1).clamp(0, len(sp) - 2)
+        return i.to(sig.dtype) + (sig - sp[i]) / (sp[i + 1] - sp[i])
 
     # -----------------------------------------------------------------------
     # Champs
@@ -302,6 +343,8 @@ class SigmaGrid:
         vel = self.zeros()
         Zu = self.P["u"][2]                                           # (nz, ny, nx+1)
         hu = Zu[0] - 0.5 * (Zu[1] - Zu[0])                            # sol sous chaque face u
+        if self.stretch != 1.0:
+            hu = (Zu[0] - self._sigma_u[0] * self.top) / (1 - self._sigma_u[0])
         H = self.top - hu
         vel[0, :self.nz, :self.ny, :] = self._log_u((Zu - hu).clamp(min=0), H)
         return vel
@@ -363,6 +406,8 @@ class SigmaGrid:
         if getattr(self, "mix_z0", None) is not None:
             # hauteur au-dessus du sable : u, v à (k+1/2)T (real_z_only=False), w à kT (True)
             ground = Z[1:2] if real_z_only else Z[1:2] - 0.5 * (Z[2:3] - Z[1:2])
+            if self.stretch != 1.0:
+                ground = self._ground_below(Z, faces=real_z_only)[None]
             D = Z - ground if getattr(self, "mix_zref", None) is None else Z - self.mix_zref
             if getattr(self, "wall", None) is not None and comp is not None:
                 dh, hb = self.wall[comp]
@@ -444,7 +489,11 @@ class SigmaGrid:
         """Valeur de la composante `comp` (champ paddé A_p) au point physique (x, y, z)."""
         oz, oy, ox = self._OFF[comp]
         h = self._h_at(x, y)
-        k = (z - h) / (self.top - h) * self.nz
+        if self.stretch == 1.0:
+            k = (z - h) / (self.top - h) * self.nz
+        else:
+            p = self._p_of_sigma((z - h) / (self.top - h), faces=(oz == 0.0))
+            return _interp3(A_p, p, y - oy + 1, x - ox + 1)
         return _interp3(A_p, k - oz + 1, y - oy + 1, x - ox + 1)
 
     def _vel_at(self, u_p, v_p, w_p, x, y, z):
@@ -508,6 +557,28 @@ class SigmaGrid:
         a1 = torch.gather(A_p, 0, (p0 + 1)[None])[0]
         return (1 - f) * a0 + f * a1
 
+    def _column_at(self, A_p, Z_p, height, half, faces):
+        """[stretch] Valeur à `height` au-dessus du sol : indice continu par l'inverse géométrique."""
+        Zr = Z_p[:, 1:-1, 1:-1]
+        h = self._ground_below(Zr, faces=faces)
+        p = self._p_of_sigma(height / (self.top - h), faces).clamp(0, A_p.shape[0] - 1 - 1e-4)
+        p0 = p.floor().long()
+        f = p - p0
+        A = A_p[:, 1:-1, 1:-1]
+        a0 = torch.gather(A, 0, p0[None])[0]
+        a1 = torch.gather(A, 0, (p0 + 1)[None])[0]
+        return (1 - f) * a0 + f * a1
+
+    def _ground_wind_stretched(self, u_p, v_p, w_p, height, with_w, vel):
+        us = self._column_at(u_p, self.Zu_p, height, 0.5, False)
+        vs = self._column_at(v_p, self.Zv_p, height, 0.5, False)
+        wind = torch.zeros((3, self.ny + 1, self.nx + 1), device=vel.device, dtype=vel.dtype)
+        wind[0, :self.ny, :] = us
+        wind[1, :, :self.nx] = vs
+        if with_w:
+            wind[2, :self.ny, :self.nx] = self._column_at(w_p, self.Zw_p, height, 0.0, True)
+        return wind
+
     def ground_wind(self, vel, height, with_w=False):
         """
         Vent à `height` au-dessus de la surface, au format wind2D_raw de
@@ -515,6 +586,8 @@ class SigmaGrid:
         w au centre des cellules (seulement si with_w, sinon 0 comme avant).
         """
         u_p, v_p, w_p = self.fields(vel)
+        if self.stretch != 1.0:
+            return self._ground_wind_stretched(u_p, v_p, w_p, height, with_w, vel)
         us = self._sample_column(u_p[:, 1:-1, 1:-1], self.Tu_p[1, 1:-1, 1:-1], height)  # (ny, nx+1)
         vs = self._sample_column(v_p[:, 1:-1, 1:-1], self.Tv_p[1, 1:-1, 1:-1], height)  # (ny+1, nx)
         wind = torch.zeros((3, self.ny + 1, self.nx + 1), device=vel.device, dtype=vel.dtype)
