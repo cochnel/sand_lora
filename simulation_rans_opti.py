@@ -185,6 +185,9 @@ parser.add_argument("--wind_init_wake", type=float, default=60.0,
 parser.add_argument("--wind_init_file", type=str, default=None,
                     help="Vent de départ lu dans un .pt (clé 'vel', forme (3, res_z+1, res+1, res+1)), "
                          "ex. results/sand_height_1115/vel_final.pt (Stable Fluids) ; en grille déformée, interpolé en z sur chaque colonne. Défaut : comme avant")
+parser.add_argument("--inflow_profile_ckpt", type=str, default=None,
+                    help="[wind_bc inflow/profile] Profil de vent entrant = moyenne par couche de u dans ce checkpoint "
+                         "(run périodique convergé, mêmes res_z/z_stretch) au lieu du profil log théorique. Défaut : comme avant")
 parser.add_argument("--sand_inflow_rate", type=float, default=0.01,
                     help="[random] Hauteur moyenne (cellules) ajoutée par pas à chaque cellule de la colonne x-")
 args = parser.parse_args()
@@ -639,7 +642,23 @@ def make_grid(ground_h, sand_h):
             g.set_wall_distance(ground_wall)
     if args.wind_angle:
         g.set_angle(math.radians(wind_angle_now))
+    if inflow_profile is not None and g.inflow:
+        g.u_in = inflow_profile.to(device=g.u_in.device, dtype=g.u_in.dtype)
     return g
+
+
+# --inflow_profile_ckpt : profil de vent entrant (x-) = profil u(couche) moyen d'un checkpoint périodique
+# convergé (équilibre discret du modèle), au lieu du profil log théorique ; mêmes res_z / z_stretch requis
+inflow_profile = None
+if args.inflow_profile_ckpt is not None:
+    if args.wind_bc not in ("inflow", "profile"):
+        parser.error("--inflow_profile_ckpt nécessite --wind_bc inflow ou profile")
+    _u = torch.load(args.inflow_profile_ckpt, map_location="cpu", weights_only=False)["vel"][0]
+    if _u.shape[0] != res_z + 1:
+        parser.error(f"--inflow_profile_ckpt : {_u.shape[0] - 1} couches dans le checkpoint, {res_z} attendues")
+    inflow_profile = _u[:res_z, :-1, :-1].mean(dim=(1, 2))[:, None, None]
+    print(f"profil d'entrée lu dans {args.inflow_profile_ckpt} : u(couche 0) = {inflow_profile[0, 0, 0]:.3f}, "
+          f"u(haut) = {inflow_profile[-1, 0, 0]:.3f}")
 
 
 def make_wind2d_deformed(vel, grid):
