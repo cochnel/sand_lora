@@ -44,6 +44,8 @@ parser.add_argument("--speed_limit",    type=float, default=0.8)
 parser.add_argument("--dt_salt_base",   type=float, default=1.0)
 parser.add_argument("--save_every",     type=int,   default=50)
 # --- paramètres vent ---
+parser.add_argument("--visc_scale",     type=float, default=1.0,
+                    help="Multiplie la viscosité turbulente du vent (test de la bulle derrière la crête). 1 = comme avant")
 parser.add_argument("--nu_wind",        type=float, default=0.5,
                     help="Viscosité effective (nu_mol + nu_turb). Papier: nu_turb=0.5")
 parser.add_argument("--lambda_p",       type=float, default=10.0,
@@ -192,9 +194,12 @@ parser.add_argument("--sand_inflow_rate", type=float, default=0.01,
                     help="[random] Hauteur moyenne (cellules) ajoutée par pas à chaque cellule de la colonne x-")
 args = parser.parse_args()
 
-if (args.normal_smooth > 0 or args.avalanche_converge) and args.sand_inflow != "periodic":
-    parser.error("--normal_smooth et --avalanche_converge nécessitent --sand_inflow periodic "
-                 "(lissage FFT périodique, fantômes re-paddés sans perte de masse)")
+if args.normal_smooth > 0 and args.sand_inflow != "periodic":
+    parser.error("--normal_smooth nécessite --sand_inflow periodic (lissage FFT périodique)")
+if args.avalanche_converge and args.sand_inflow == "none":
+    # periodic : fantômes repliés (masse conservée) ; recycle/random/saturated : bords libres (fantôme =
+    # cellule voisine, rien ne sort par l'avalanche) ; none : la lib remet les bords à 0 -> interdit
+    parser.error("--avalanche_converge nécessite --sand_inflow periodic, recycle, random ou saturated")
 if args.sand_outflow and (args.sand_inflow != "periodic" or args.transport != "paper"):
     parser.error("--sand_outflow nécessite --sand_inflow periodic --transport paper")
 if args.sand_inflow != "none" and args.transport != "paper":
@@ -403,7 +408,7 @@ reopti_every        = args.reopti_every
 n_iter_init         = args.n_iter_init
 n_iter_reopti       = args.n_iter_reopti
 
-nu_wind   = args.nu_wind
+nu_wind   = args.nu_wind * args.visc_scale   # --visc_scale : 1 = comme avant
 lambda_p  = args.lambda_p
 alpha_adv = args.alpha_adv
 lr_wind   = args.lr_wind
