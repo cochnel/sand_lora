@@ -26,6 +26,7 @@ Viscosité : nu_eff = nu_mol + nu_turb, papier pose nu_turb = 0.5.
 import argparse
 import json
 import math
+import time
 import os
 import sys
 
@@ -187,6 +188,13 @@ parser.add_argument("--wind_init_wake", type=float, default=60.0,
 parser.add_argument("--wind_init_file", type=str, default=None,
                     help="Vent de départ lu dans un .pt (clé 'vel', forme (3, res_z+1, res+1, res+1)), "
                          "ex. results/sand_height_1115/vel_final.pt (Stable Fluids) ; en grille déformée, interpolé en z sur chaque colonne. Défaut : comme avant")
+parser.add_argument("--wind_net",       type=str,   default=None,
+                    help="[deformed] Vent donné par un réseau (A2, entrée normales) avec correction LoRA : fichier "
+                         "net_NNNNN.pt de tools/nn_battery.py online_fit --phase2 lora. À chaque ré-optimisation, "
+                         "n_iter_reopti pas d'Adam sur les seuls poids LoRA (même énergie que la méthode sans réseau) ; "
+                         "n_iter_init pas au départ. Défaut : comme avant (vent optimisé directement)")
+parser.add_argument("--wind_net_lr",    type=float, default=1e-3, help="[wind_net] pas d'Adam des poids LoRA")
+parser.add_argument("--wind_net_rank",  type=int,   default=16,   help="[wind_net] rang LoRA (doit être celui du fichier)")
 parser.add_argument("--inflow_profile_ckpt", type=str, default=None,
                     help="[wind_bc inflow/profile] Profil de vent entrant = moyenne par couche de u dans ce checkpoint "
                          "(run périodique convergé, mêmes res_z/z_stretch) au lieu du profil log théorique. Défaut : comme avant")
@@ -639,6 +647,7 @@ if args.sat_free_radius > 0 and args.sat_length > 0 and (ground_heights_np > 0).
 def make_grid(ground_h, sand_h):
     """[deformed] Grille qui épouse ground_h + sand_h (non paddés)."""
     g = SigmaGrid(ground_h + sand_h, res_z, top, inflow_speed, args.wind_bc, stretch=args.z_stretch)
+    g.h_in = ground_h + sand_h                                   # [--wind_net] relief vu par le réseau
     if args.mixing_z0 > 0:
         # longueur de mélange : nu(d) = nu (d + z0) / l_ref, l_ref = demi-hauteur libre initiale (fixe)
         g.set_mixing_length(args.mixing_z0 / m, mixing_lref,
@@ -825,8 +834,65 @@ def _save_wind_opti(vel_, iter_):
     plt.close(fig_)
 
 
+wind_net = None
+if args.wind_net is not None:
+    # --wind_net : réseau du test tools/nn_battery.py (mêmes réglages de vent exigés : vérifiés ci-dessous)
+    if not deformed:
+        parser.error("--wind_net nécessite --grid deformed")
+    sys.path.insert(0, os.path.join(_HERE, "tools"))
+    import nn_battery as _NB
+    _p = _NB.P
+    _chk = {"res_x": (res_x, _p["res_x"]), "res_z": (res_z, _p["res_z"]), "top": (top, _p["top"]),
+            "z_stretch": (args.z_stretch, _p["stretch"]), "inflow_speed": (inflow_speed, _p["U"]),
+            "nu_wind": (nu_wind, _p["nu"]), "lambda_p": (lambda_p, _p["lambda_p"]), "alpha_adv": (alpha_adv, _p["alpha"]),
+            "mixing_z0": (args.mixing_z0, _p["mixing_z0"]), "domain_size": (domain_size, _p["domain"]),
+            "wind_bc": (args.wind_bc, "periodic_xy")}
+    _bad = {k: v for k, v in _chk.items() if (abs(v[0] - v[1]) > 1e-9 if isinstance(v[0], float) else v[0] != v[1])}
+    if _bad or not args.mixing_prandtl or not args.volume_weight:
+        parser.error(f"--wind_net : réglages différents de ceux du réseau (simulation, réseau) : {_bad}, "
+                     f"mixing_prandtl={args.mixing_prandtl}, volume_weight={args.volume_weight}")
+    wind_net = _NB.build("A2", "normals")
+    _lora_params = _NB.apply_lora(wind_net, args.wind_net_rank)
+    _st = torch.load(args.wind_net, map_location=device)
+    wind_net.load_state_dict(_st["net"])
+    wind_net_opt = torch.optim.Adam(_lora_params, lr=args.wind_net_lr)
+    print(f"--wind_net : {args.wind_net} (A2, normales, LoRA rang {args.wind_net_rank}, pas {args.wind_net_lr})")
+wind_time = 0.0                                                  # temps cumulé de ré-optimisation du vent (s)
+
+
+def reopti_net(vel, n_iter):
+    """[--wind_net] n_iter pas d'Adam sur les poids LoRA ; énergie identique à opti_vel_deformed."""
+    x = _NB.raw_input(grid.h_in.to(torch.float32), "normals")
+    for _ in range(n_iter):
+        v = wind_net(x, grid)
+        e = grid.energy(*grid.fields(v), nu_wind, lambda_p, args.volume_weight)
+        adv = alpha_adv * grid.advection_grad(v.detach(), args.volume_weight)
+        wind_net_opt.zero_grad()
+        (e + (adv * v).sum()).backward()
+        wind_net_opt.step()
+    with torch.no_grad():
+        v = wind_net(x, grid)
+    if v.shape != vel.shape:
+        raise ValueError(f"--wind_net : vent du réseau {tuple(v.shape)}, attendu {tuple(vel.shape)}")
+    return v.detach()
+
+
 def reopti(vel, n_iter, save_every=0, save_fn=None):
-    """Optimise le vent avec la grille choisie (--grid)."""
+    """Optimise le vent avec la grille choisie (--grid) ; temps cumulé dans wind_time."""
+    global wind_time
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.time()
+    out = _reopti(vel, n_iter, save_every, save_fn)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    wind_time += time.time() - t0
+    return out
+
+
+def _reopti(vel, n_iter, save_every=0, save_fn=None):
+    if wind_net is not None:
+        return reopti_net(vel, n_iter)
     if deformed:
         return opti_vel_deformed(vel, grid, nu_wind, lambda_p, alpha_adv,
                                  n_iter=n_iter, lr=lr_wind,
@@ -947,7 +1013,8 @@ for step in range(start_step, total_steps):
         if step % 50 == 0:
             print(f"  Step {step:4d} | Sand mass: {sand_heights.sum().item():.1f}"
                   + (f" | avalanche: {n_aval} it." if args.avalanche_converge else "")
-                  + (f" | lost x: {sand_lost:.1f}" if args.sand_outflow else ""))
+                  + (f" | lost x: {sand_lost:.1f}" if args.sand_outflow else "")
+                  + f" | vent : {wind_time:.0f} s cumulés")
     else:
         if step % 10 == 0:
             print(f"  Step {step:4d} | warming up wind...")
