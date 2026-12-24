@@ -193,6 +193,7 @@ parser.add_argument("--wind_net",       type=str,   default=None,
                          "net_NNNNN.pt de tools/nn_battery.py online_fit --phase2 lora. À chaque ré-optimisation, "
                          "n_iter_reopti pas d'Adam sur les seuls poids LoRA (même énergie que la méthode sans réseau) ; "
                          "n_iter_init pas au départ. Défaut : comme avant (vent optimisé directement)")
+parser.add_argument("--wind_net_arch",  type=str,   default="A2", help="[wind_net] architecture du réseau (A2, U)")
 parser.add_argument("--wind_net_lr",    type=float, default=1e-3, help="[wind_net] pas d'Adam des poids LoRA")
 parser.add_argument("--wind_net_rank",  type=int,   default=16,   help="[wind_net] rang LoRA (doit être celui du fichier)")
 parser.add_argument("--inflow_profile_ckpt", type=str, default=None,
@@ -711,7 +712,8 @@ elif args.wind_init_uniform:
 if args.wind_init_file is not None:
     # --wind_init_file : vent de départ lu dans un fichier (ex. vel_final.pt de simulation_stable_fluids.py)
     _v = torch.load(args.wind_init_file, map_location="cpu")["vel"].to(device=device, dtype=dtype)
-    if _v.shape != vel.shape:
+    # en grille déformée, le nombre de couches peut différer (interpolation en z, profil au-dessus)
+    if (_v.shape[2:] != vel.shape[2:]) if deformed else (_v.shape != vel.shape):
         raise ValueError(f"--wind_init_file : forme {tuple(_v.shape)}, attendu {tuple(vel.shape)}")
     if args.wind_init_smooth > 0:
         # convolution normalisée par le masque fluide (vent non nul) : les obstacles (vent 0) ne
@@ -737,12 +739,16 @@ if args.wind_init_file is not None:
             t = (Zt / args.wind_init_zscale - z0).clamp(0, A.shape[0] - 1)
             k0 = t.floor().long().clamp(max=A.shape[0] - 2)
             a = t - k0
-            return (1 - a) * A.gather(0, k0) + a * A.gather(0, k0 + 1)
+            out = (1 - a) * A.gather(0, k0) + a * A.gather(0, k0 + 1)
+            # au-dessus du plafond du vent lu : pas de donnée -> NaN, remplacé par le vent d'équilibre
+            return torch.where(Zt / args.wind_init_zscale - z0 > A.shape[0] - 1, float("nan"), out)
         _vel_eq = vel
+        _nz = _v.shape[1] - 1                                    # couches du vent lu
         vel = grid.zeros()
-        vel[0, :res_z, :res_x, :] = _interp_z(_v[0, :res_z, :res_x, :], 0.5, grid.P["u"][2])
-        vel[1, :res_z, :, :res_x] = _interp_z(_v[1, :res_z, :, :res_x], 0.5, grid.P["v"][2])
+        vel[0, :res_z, :res_x, :] = _interp_z(_v[0, :_nz, :res_x, :], 0.5, grid.P["u"][2])
+        vel[1, :res_z, :, :res_x] = _interp_z(_v[1, :_nz, :, :res_x], 0.5, grid.P["v"][2])
         vel[2, :, :res_x, :res_x] = _interp_z(_v[2, :, :res_x, :res_x], 0.0, grid.P["w"][2])
+        vel = torch.where(torch.isnan(vel), _vel_eq, vel)
         if args.wind_init_blend > 0:
             # vent lu gardé seulement autour des obstacles et dans leur sillage (bâtiment prolongé
             # de --wind_init_wake cellules vers x+) ; ailleurs vent d'équilibre de départ (profil
@@ -842,16 +848,12 @@ if args.wind_net is not None:
     sys.path.insert(0, os.path.join(_HERE, "tools"))
     import nn_battery as _NB
     _p = _NB.P
-    _chk = {"res_x": (res_x, _p["res_x"]), "res_z": (res_z, _p["res_z"]), "top": (top, _p["top"]),
-            "z_stretch": (args.z_stretch, _p["stretch"]), "inflow_speed": (inflow_speed, _p["U"]),
-            "nu_wind": (nu_wind, _p["nu"]), "lambda_p": (lambda_p, _p["lambda_p"]), "alpha_adv": (alpha_adv, _p["alpha"]),
-            "mixing_z0": (args.mixing_z0, _p["mixing_z0"]), "domain_size": (domain_size, _p["domain"]),
-            "wind_bc": (args.wind_bc, "periodic_xy")}
-    _bad = {k: v for k, v in _chk.items() if (abs(v[0] - v[1]) > 1e-9 if isinstance(v[0], float) else v[0] != v[1])}
-    if _bad or not args.mixing_prandtl or not args.volume_weight:
-        parser.error(f"--wind_net : réglages différents de ceux du réseau (simulation, réseau) : {_bad}, "
-                     f"mixing_prandtl={args.mixing_prandtl}, volume_weight={args.volume_weight}")
-    wind_net = _NB.build("A2", "normals")
+    # réglages du réseau = ceux de la simulation (le réseau ne dépend que de res_z et de U ; le sol fixe est déjà
+    # dans le relief de la grille, donc pas de GROUND côté réseau)
+    _p.update(res_z=res_z, U=inflow_speed, nu=nu_wind, lambda_p=lambda_p, alpha=alpha_adv,
+              volume_weight=bool(args.volume_weight), wind_bc=args.wind_bc)
+    _NB.A.GROUND = None
+    wind_net = _NB.build(args.wind_net_arch, "normals")
     _lora_params = _NB.apply_lora(wind_net, args.wind_net_rank)
     _st = torch.load(args.wind_net, map_location=device)
     wind_net.load_state_dict(_st["net"])

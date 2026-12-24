@@ -30,16 +30,26 @@ OPT_DIR = "results/nn_A_1321"                    # vents de la méthode sans ré
 # ---------------------------------------------------------------------------
 # Entrées
 # ---------------------------------------------------------------------------
+def pad_mode():
+    """Bords vus par le réseau : périodiques pour les scènes périodiques (dunes, comme avant), sinon prolongés
+    (domaine ouvert, ex. Poppema : un raccord périodique y crée des ondes parasites aux bords)."""
+    return "circular" if P["wind_bc"] in ("periodic", "periodic_xy") else "replicate"
+
+
 def normals(h):
-    """Normales de la carte de hauteur (cellules, différences centrées périodiques) : (3, ny, nx)."""
-    dx = 0.5 * (torch.roll(h, -1, 1) - torch.roll(h, 1, 1))
-    dy = 0.5 * (torch.roll(h, -1, 0) - torch.roll(h, 1, 0))
+    """Normales de la carte de hauteur (cellules, différences centrées ; bords selon pad_mode) : (3, ny, nx)."""
+    hp = F.pad(h[None, None], (1, 1, 1, 1), mode=pad_mode())[0, 0]
+    dx = 0.5 * (hp[1:-1, 2:] - hp[1:-1, :-2])
+    dy = 0.5 * (hp[2:, 1:-1] - hp[:-2, 1:-1])
     n = torch.stack([-dx, -dy, torch.ones_like(h)])
     return n / n.norm(dim=0, keepdim=True)
 
 
 def raw_input(h, kind):
-    """(C, ny, nx) centré : hauteur / 5 (comme le réseau A) ou les 3 composantes de la normale."""
+    """(C, ny, nx) centré : hauteur / 5 (comme le réseau A) ou les 3 composantes de la normale.
+    Surface vue par le réseau = sable + sol fixe éventuel (A.GROUND)."""
+    if A.GROUND is not None:
+        h = h + A.GROUND
     if kind == "h":
         return ((h - h.mean()) / 5.0)[None]
     n = normals(h)
@@ -57,8 +67,8 @@ def pyramid(x):
         k = torch.exp(-0.5 * (torch.arange(-r, r + 1, device=x.device, dtype=x.dtype) / s) ** 2)
         k = (k / k.sum())
         C = x.shape[1]
-        y = F.conv2d(F.pad(x, (r, r, 0, 0), mode="circular"), k.view(1, 1, 1, -1).expand(C, 1, 1, -1), groups=C)
-        y = F.conv2d(F.pad(y, (0, 0, r, r), mode="circular"), k.view(1, 1, -1, 1).expand(C, 1, -1, 1), groups=C)
+        y = F.conv2d(F.pad(x, (r, r, 0, 0), mode=pad_mode()), k.view(1, 1, 1, -1).expand(C, 1, 1, -1), groups=C)
+        y = F.conv2d(F.pad(y, (0, 0, r, r), mode=pad_mode()), k.view(1, 1, -1, 1).expand(C, 1, -1, 1), groups=C)
         out.append(y)
     return torch.cat(out, 1)
 
@@ -67,8 +77,8 @@ def to_vel(d, g):
     """Sortie (3, nz+1, ny, nx) du réseau -> vent = profil log d'équilibre + correction (x U)."""
     corr = torch.zeros((3, g.nz + 1, g.ny + 1, g.nx + 1), device=d.device, dtype=d.dtype)
     corr[:, :, :g.ny, :g.nx] = d * P["U"]
-    corr[:, :, g.ny, :g.nx] = corr[:, :, 0, :g.nx]               # faces périodiques (non utilisées)
-    corr[:, :, :, g.nx] = corr[:, :, :, 0]
+    corr[:, :, g.ny, :g.nx] = corr[:, :, 0 if g.periodic_y else g.ny - 1, :g.nx]   # périodique : face recopiée ;
+    corr[:, :, :, g.nx] = corr[:, :, :, 0 if g.periodic_x else g.nx - 1]          # sinon bord libre prolongé
     return g.log_profile() + corr
 
 
@@ -88,6 +98,36 @@ class NetA(nn.Module):
 
     def forward(self, x, g):
         return to_vel(self.body(pyramid(x))[0].view(3, g.nz + 1, g.ny, g.nx), g)
+
+
+class NetU(nn.Module):
+    """U-Net (encodeur-décodeur à 4 niveaux, liens directs) : chaque point de sortie voit tout le domaine
+    (sillage derrière un obstacle). Même entrée (pyramide) et même sortie (correction du profil log) que A."""
+    def __init__(self, nz, cin, widths=(64, 128, 256, 512)):
+        super().__init__()
+        def block(a, b):
+            return nn.Sequential(nn.Conv2d(a, b, 3, padding=1, padding_mode="circular"), nn.GELU(),
+                                 nn.Conv2d(b, b, 3, padding=1, padding_mode="circular"), nn.GELU())
+        c0 = cin * len(SIGMAS)
+        self.enc = nn.ModuleList(); c = c0
+        for w in widths:
+            self.enc.append(block(c, w)); c = w
+        self.mid = block(c, c)
+        self.dec = nn.ModuleList()
+        for w in reversed(widths):
+            self.dec.append(block(c + w, w)); c = w
+        self.out = nn.Conv2d(c, 3 * (nz + 1), 3, padding=1, padding_mode="circular")
+        nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)
+
+    def forward(self, x, g):
+        f = pyramid(x); skips = []
+        for e in self.enc:
+            f = e(f); skips.append(f); f = F.avg_pool2d(f, 2)
+        f = self.mid(f)
+        for d, sk in zip(self.dec, reversed(skips)):
+            f = F.interpolate(f, size=sk.shape[-2:], mode="bilinear", align_corners=False)
+            f = d(torch.cat([f, sk], 1))
+        return to_vel(self.out(f)[0].view(3, g.nz + 1, g.ny, g.nx), g)
 
 
 # ---------------------------------------------------------------------------
@@ -186,8 +226,13 @@ class NetAF(nn.Module):
 def build(arch, inp):
     cin = 1 if inp == "h" else 3
     if arch == "A2":                                             # A plus grand : largeurs doublées
-        return NetA(P["res_z"], cin, widths=(64, 128, 256, 512)).to(DEV)
-    return {"A": NetA, "C": NetC, "AF": NetAF}[arch](P["res_z"], cin).to(DEV)
+        net = NetA(P["res_z"], cin, widths=(64, 128, 256, 512))
+    else:
+        net = {"A": NetA, "C": NetC, "AF": NetAF, "U": NetU}[arch](P["res_z"], cin)
+    for m in net.modules():                                      # bords des convolutions : voir pad_mode
+        if isinstance(m, nn.Conv2d) and m.padding_mode != "zeros":
+            m.padding_mode = pad_mode()
+    return net.to(DEV)
 
 
 SHAPE_DIR = None                                 # sinon : formes lues dans ce dossier (ex. grille 256)
@@ -254,8 +299,8 @@ def train_eval(fwd, opt, g, iters, ev, every=50, params=None):
     for i in range(iters + 1):
         vel = fwd()
         vel.retain_grad()
-        e = g.energy(*g.fields(vel), P["nu"], P["lambda_p"], True)
-        adv = P["alpha"] * g.advection_grad(vel.detach(), True)
+        e = g.energy(*g.fields(vel), P["nu"], P["lambda_p"], P["volume_weight"])
+        adv = P["alpha"] * g.advection_grad(vel.detach(), P["volume_weight"])
         loss = e + (adv * vel).sum()
         opt.zero_grad(); loss.backward()
         res = vel.grad.norm().item()
@@ -291,9 +336,9 @@ def run_refine(out, n=0, iters=10000, avg=2000, lr=2e-4):
 
 def grad_total(g, vel):
     v = vel.detach().clone().requires_grad_(True)
-    e = g.energy(*g.fields(v), P["nu"], P["lambda_p"], True); e.backward()
+    e = g.energy(*g.fields(v), P["nu"], P["lambda_p"], P["volume_weight"]); e.backward()
     with torch.no_grad():
-        return (v.grad + P["alpha"] * g.advection_grad(v.detach(), True)).norm().item(), e.item()
+        return (v.grad + P["alpha"] * g.advection_grad(v.detach(), P["volume_weight"])).norm().item(), e.item()
 
 
 def run_variant(out, arch, inp, lr, seed, shapes=SHAPES, iters=ITERS, tag=""):
@@ -592,7 +637,7 @@ def budget_fig(out, runs):
     for r in runs:
         key = "sans réseau (méthode actuelle)" if r["method"] == "opt" else (
             ("LoRA rang 16, pas 1e-03" if "lora" in r["name"] else "réseau complet")
-            + (" (direct)" if r.get("phase1") == "energy" else ""))
+            + (" (direct)" if r.get("phase1") == "energy" else "") + (" [U-Net]" if r.get("arch") == "U" else ""))
         if r["method"] != "opt" and "lora" in r["name"] and r.get("lr2") not in (1e-3,):
             continue
         rows = [x for x in r["rows"][1:] if x["err3d"] is not None]
@@ -604,12 +649,15 @@ def budget_fig(out, runs):
     import numpy as np
     budgets = sorted({p[0] for pts in groups.values() for p in pts})
     show = [k for k in ("sans réseau (méthode actuelle)", "LoRA rang 16, pas 1e-03", "réseau complet",
-                        "LoRA rang 16, pas 1e-03 (direct)", "réseau complet (direct)") if k in groups]
+                        "LoRA rang 16, pas 1e-03 (direct)", "réseau complet (direct)",
+                        "LoRA rang 16, pas 1e-03 [U-Net]", "réseau complet [U-Net]") if k in groups]
     cols = {"sans réseau (méthode actuelle)": "#555555", "LoRA rang 16, pas 1e-03": "#0033ff", "réseau complet": "#bcbd22",
-            "LoRA rang 16, pas 1e-03 (direct)": "#7fa0ff", "réseau complet (direct)": "#e0e08a"}
+            "LoRA rang 16, pas 1e-03 (direct)": "#7fa0ff", "réseau complet (direct)": "#e0e08a",
+            "LoRA rang 16, pas 1e-03 [U-Net]": "#1a9850", "réseau complet [U-Net]": "#91cf60"}
     short = {"sans réseau (méthode actuelle)": "sans réseau", "LoRA rang 16, pas 1e-03": "réseau (LoRA), copie",
              "réseau complet": "réseau complet, copie", "LoRA rang 16, pas 1e-03 (direct)": "réseau (LoRA), direct",
-             "réseau complet (direct)": "réseau complet, direct"}
+             "réseau complet (direct)": "réseau complet, direct",
+             "LoRA rang 16, pas 1e-03 [U-Net]": "U-Net (LoRA), copie", "réseau complet [U-Net]": "U-Net complet, copie"}
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.5))
     w = 0.8 / max(len(show), 1)
     for ax, j, yl in ((axes[0], 2, "erreur du vent 3D (%)"), (axes[1], 3, "erreur du vent au sol, u à ε (%)")):
@@ -631,7 +679,7 @@ def budget_fig(out, runs):
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
     axes[0].legend(loc="upper left", frameon=False)
-    fig.suptitle(f"{ {'nn_transverse': 'Dunes transverses (1301), formes tous les 1000 pas', 'nn_barkhane': 'Barkhane (1286)', 'nn_succ': 'Dunes transverses (1301), formes tous les 100 pas', 'nn_grosses_barkhanes': '2 grosses barkhanes (1326), formes tous les 100 pas', 'nn_champ_barkhanes': 'Champ de 5 barkhanes (1324), formes tous les 100 pas'}.get(os.path.basename(os.path.normpath(out)), out)} : erreur du vent selon le nombre d'itérations par forme "
+    fig.suptitle(f"{ {'nn_transverse': 'Dunes transverses (1301), formes tous les 1000 pas', 'nn_barkhane': 'Barkhane (1286)', 'nn_succ': 'Dunes transverses (1301), formes tous les 100 pas', 'nn_grosses_barkhanes': '2 grosses barkhanes (1326), formes tous les 100 pas', 'nn_champ_barkhanes': 'Champ de 5 barkhanes (1324), formes tous les 100 pas', 'nn_poppema': 'Poppema (bloc fixe, 1329), formes tous les 100 pas'}.get(os.path.basename(os.path.normpath(out)), out)} : erreur du vent selon le nombre d'itérations par forme "
                  "(plus bas = plus juste ; sous chaque valeur : temps par forme)\n"
                  "moyenne sur 10 formes successives ; non compté : copie de départ du réseau ≈ 200 s, une seule fois",
                  fontsize=11)
@@ -664,6 +712,8 @@ def online_fig(out):
                f" — {'direct' if r.get('phase1') == 'energy' else 'copie'} puis énergie" if "fit" in r["name"] else ""))
         if r.get("phase1") == "energy":
             kw = dict(kw, ls="--")
+        if r.get("arch") == "U":
+            kw = dict(kw, color="#1a9850" if "lora" in r["name"] else "#91cf60", lw=2.2)
         for ax, j in ((axes[0], 4), (axes[1], 5)):
             t0, first = 0.0, True
             for k, c in enumerate(r["curves"]):
@@ -782,6 +832,9 @@ def main():
     ap.add_argument("--init_avg", type=int, default=1000, help="[ref_from_init] moyenne sur les dernières itérations")
     ap.add_argument("--ref_max", type=float, default=0.2, help="critère d'échec : résidu max d'une référence")
     ap.add_argument("--phase2", choices=["full", "lora"], default="full")
+    ap.add_argument("--grid_from_xp", action="store_true",
+                    help="grille, bords et sol fixe repris de results/sand_height_<xp>/params.json (ex. Poppema) "
+                         "au lieu des réglages des scènes de dunes")
     ap.add_argument("--phase1", choices=["copy", "energy"], default="copy",
                     help="[online_fit] forme 0 : copie du vent sans réseau (défaut) ou énergie directe (réseau direct)")
     ap.add_argument("--lora_rank", type=int, default=16)
@@ -789,7 +842,8 @@ def main():
     ap.add_argument("--n_reopti", type=int, default=300, help="[online_opt/online_fit] itérations par forme")
     ap.add_argument("--only0", action="store_true", help="forme 0 seulement (3000 it.), suffixe _f0")
     ap.add_argument("out")
-    ap.add_argument("--arch", choices=["A", "A2", "C", "AF"], default="A")
+    ap.add_argument("--arch", choices=["A", "A2", "C", "AF", "U"], default="A")
+    ap.add_argument("--n_fit", type=int, default=6000, help="[online_fit] itérations de la phase 1 (copie ou énergie directe)")
     ap.add_argument("--input", choices=["h", "normals"], default="h")
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=0)
@@ -805,6 +859,8 @@ def main():
     SHAPE_DIR, REF_MAX = a.shape_dir, a.ref_max
     if a.xp is not None:
         XP = a.xp
+    if a.grid_from_xp:
+        print("grille reprise de", A.configure(XP)["nb_xp"], "| P =", {k: v for k, v in P.items() if k != "h0_mean"}, flush=True)
     if a.steps:
         b, e, d = (int(v) for v in a.steps.split(":"))
         STEPS_ALL = tuple(range(b, e + 1, d))
@@ -836,7 +892,7 @@ def main():
     elif a.mode == "refine":
         run_refine(a.out)
     elif a.mode == "online_fit":
-        run_online_fit(a.out, a.arch, a.input, a.lr, n_reopti=a.n_reopti, phase2=a.phase2, lora_rank=a.lora_rank,
+        run_online_fit(a.out, a.arch, a.input, a.lr, n_fit=a.n_fit, n_reopti=a.n_reopti, phase2=a.phase2, lora_rank=a.lora_rank,
                        lr2=a.lr2, phase1=a.phase1)
     elif a.mode == "online_fig":
         online_fig(a.out)

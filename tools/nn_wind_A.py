@@ -25,8 +25,35 @@ sys.path.insert(0, os.getcwd())
 from sigma_grid import SigmaGrid
 
 P = dict(res_x=128, domain=40.0, res_z=96, top=80.0, stretch=1.0217, U=1.25, nu=0.5, lambda_p=10.0,
-         alpha=1.0, lr_wind=0.005, mixing_z0=0.001, epsilon=0.1, n_init=6000, n_reopti=300)
+         alpha=1.0, lr_wind=0.005, mixing_z0=0.001, epsilon=0.1, n_init=6000, n_reopti=300,
+         wind_bc="periodic_xy", volume_weight=True, prandtl=True, h0_mean=None)
 M = P["domain"] / P["res_x"]                     # taille d'une cellule (m)
+GROUND = None                                    # [configure] sol non érodable (cellules), ajouté au sable
+
+
+def configure(xp):
+    """Réglages du vent repris de results/sand_height_<xp>/params.json (grille, bords, sol fixe), au lieu de ceux
+    des scènes de dunes (40 m, périodique). Même construction que make_grid de simulation_rans_opti.py."""
+    global M, GROUND
+    import json
+    import numpy as np
+    p = json.load(open(f"results/sand_height_{xp}/params.json"))
+    res_z = p.get("res_z", 40)
+    P.update(res_x=p["res_x"], domain=p["domain_size"], res_z=res_z,
+             top=p["top"] if p.get("top") is not None else float(res_z), stretch=p.get("z_stretch", 1.0),
+             U=p["inflow_speed"], nu=p["nu_wind"] * p.get("visc_scale", 1.0), lambda_p=p["lambda_p"],
+             alpha=p.get("alpha_adv", 1.0), lr_wind=p["lr_wind"], mixing_z0=p.get("mixing_z0", 0.0),
+             epsilon=p["epsilon"], wind_bc=p["wind_bc"], volume_weight=bool(p.get("volume_weight", False)),
+             prandtl=bool(p.get("mixing_prandtl", False)))
+    hm = np.load(f"heightmaps/{p['res_x']}/{p['heightmap']}.npy").astype(np.float32)
+    P["h0_mean"] = float(hm.mean())                # comme la simulation : l_ref fixé par la carte initiale
+    M = P["domain"] / P["res_x"]
+    if p.get("ground"):
+        GROUND = torch.tensor(np.load(f"heightmaps/{p['res_x']}/{p['ground']}.npy").astype(np.float32), device=DEV)
+    for k in ("mixing_absolute", "mixing_wall", "inflow_profile_ckpt", "wind_angle"):
+        if p.get(k):
+            raise ValueError(f"configure({xp}) : option {k} non reprise dans les tests du réseau")
+    return p
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 SIGMAS = (0, 1, 2, 4, 8, 16)                     # pyramide gaussienne de l'entrée (cellules), comme la thèse
 
@@ -37,11 +64,14 @@ def sync():
 
 
 def make_grid(h):
-    """Grille sigma identique à make_grid de la simulation pour les réglages de 1286. h : (ny, nx) en cellules."""
-    g = SigmaGrid(h, P["res_z"], P["top"], P["U"], "periodic_xy", stretch=P["stretch"])
-    z0 = P["mixing_z0"] / M
-    H = P["top"] - float(h.mean())
-    g.set_mixing_length(z0, P["nu"] * math.log((H + z0) / z0) / (0.41 ** 2 * P["U"]))   # mixing_prandtl
+    """Grille sigma identique à make_grid de la simulation (réglages de 1286 par défaut, sinon ceux de configure).
+    h : sable (ny, nx) en cellules ; le sol fixe GROUND éventuel est ajouté."""
+    hs = h if GROUND is None else h + GROUND
+    g = SigmaGrid(hs, P["res_z"], P["top"], P["U"], P["wind_bc"], stretch=P["stretch"])
+    if P["mixing_z0"] > 0:
+        z0 = P["mixing_z0"] / M
+        H = P["top"] - (float(h.mean()) if P["h0_mean"] is None else P["h0_mean"])
+        g.set_mixing_length(z0, P["nu"] * math.log((H + z0) / z0) / (0.41 ** 2 * P["U"]) if P["prandtl"] else 0.5 * H)
     return g
 
 
@@ -84,10 +114,10 @@ def optimize(g, vel0, iters, live=None, lr=None, avg_last=0):
     curve = []                                                   # (itération, temps, résidu, énergie)
     for i in range(iters + 1):
         opt.zero_grad()
-        e = g.energy(*g.fields(vel), P["nu"], P["lambda_p"], True)
+        e = g.energy(*g.fields(vel), P["nu"], P["lambda_p"], P["volume_weight"])
         e.backward()
         with torch.no_grad():
-            vel.grad += P["alpha"] * g.advection_grad(vel.detach(), True)
+            vel.grad += P["alpha"] * g.advection_grad(vel.detach(), P["volume_weight"])
         curve.append((i, time.time() - t0, vel.grad.norm().item(), e.item()))
         if live and i % 50 == 0:
             live(curve)
@@ -154,8 +184,8 @@ def train_until(net, opt, h, g, target_fn, max_it, live=None):
     for i in range(max_it + 1):
         vel = net(h, g)
         vel.retain_grad()
-        e = g.energy(*g.fields(vel), P["nu"], P["lambda_p"], True)
-        adv = P["alpha"] * g.advection_grad(vel.detach(), True)
+        e = g.energy(*g.fields(vel), P["nu"], P["lambda_p"], P["volume_weight"])
+        adv = P["alpha"] * g.advection_grad(vel.detach(), P["volume_weight"])
         loss = e + (adv * vel).sum()                             # dL/dvel = gradient de l'optimiseur
         opt.zero_grad(); loss.backward()
         res = vel.grad.norm().item()

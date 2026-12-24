@@ -30,6 +30,9 @@ parser.add_argument("--heightmap",     type=str,   default=None,
 parser.add_argument("--ground",        type=str,   default=None,
                     help="Sol non érodable heightmaps/<res_x>/<nom>.npy ; sable masqué dessous (défaut : 0)")
 parser.add_argument("--domain_size",   type=float, default=10.0)
+parser.add_argument("--avg_last",      type=str,   default=None,
+                    help="Liste K1,K2,... : sauve aussi vel_avg<K>.pt = vent moyenné sur les K derniers pas (vent "
+                         "instationnaire -> moyenne en temps). Défaut : comme avant (vel_final.pt = dernier pas seulement)")
 parser.add_argument("--wind_only",     action="store_true",
                     help="Pas d'érosion : vent seul (sauve vel_final.pt)")
 parser.add_argument("--inflow_sand_height", type=float, default=0.0,
@@ -163,6 +166,8 @@ os.makedirs(out_dir, exist_ok=True)
 
 
 # -- Boucle de simulation principale ------------------------------------------
+avg_ks = sorted(int(k) for k in args.avg_last.split(",")) if args.avg_last else []
+avg_acc = {k: None for k in avg_ks}
 for step in range(total_steps):
 
     # --- Fractions de fluide (level-set) -------------------------------------
@@ -302,9 +307,15 @@ for step in range(total_steps):
         plt.savefig(os.path.join(out_dir, f"xz_stream_{step:05d}.png"), dpi=80)
         plt.close(fig2)
 
+    for k in avg_ks:                                   # [--avg_last] somme du vent sur les k derniers pas
+        if step >= total_steps - k:
+            avg_acc[k] = vel.detach().clone() if avg_acc[k] is None else avg_acc[k] + vel.detach()
+
     time_handler.step()
 
 
 torch.save({"vel": vel.detach().cpu(), "sand": sand_heights.detach().cpu()}, os.path.join(out_dir, "vel_final.pt"))
+for k in avg_ks:
+    torch.save({"vel": (avg_acc[k] / k).cpu(), "sand": sand_heights.detach().cpu()}, os.path.join(out_dir, f"vel_avg{k}.pt"))
 print("Simulation terminée.")
 print(f"Résultats sauvegardés dans : {out_dir}")
