@@ -59,6 +59,12 @@ parser.add_argument("--n_iter_reopti",  type=int,   default=30)
 parser.add_argument("--reopti_every",   type=int,   default=10)
 parser.add_argument("--log_every",      type=int,   default=500)
 parser.add_argument("--save_every_opti",type=int,   default=500)
+parser.add_argument("--save_wind_every", type=int, default=0,
+                    help="enregistre le vent 3D (float16) + la surface tous les N pas dans wind3d_<pas>.pt "
+                         "(pour tools/export_streamlines.py / Blender) ; 0 = jamais. Ne change pas le calcul")
+parser.add_argument("--save_wind_steps", type=str, default="",
+                    help="pas où enregistrer le vent 3D, séparés par des virgules (ex. 1000,4000) ; "
+                         "s'ajoute à --save_wind_every")
 # --- choix de la grille du vent ---
 parser.add_argument("--grid",           type=str,   default="regular", choices=["regular", "deformed"],
                     help="regular: grille fixe + SDF (d'origine) | deformed: grille qui épouse le terrain")
@@ -114,6 +120,9 @@ parser.add_argument("--ustar_threshold", type=float, default=0.0,
                          "Q = k_s |u*|^2 u* (1 - u*_t^2/|u*|^2) ; 0 = pas de seuil (défaut)")
 parser.add_argument("--sat_length",     type=float, default=0.0,
                     help="[paper] longueur de saturation du flux (m) ; 0 = flux saturé partout (défaut)")
+parser.add_argument("--sat_vector", action="store_true",
+                    help="[--sat_length] relaxation le long de la direction du flux (forme vectorielle) au lieu "
+                         "de chaque composante le long de son axe (défaut, comme avant)")
 parser.add_argument("--sat_free_radius", type=float, default=0.0,
                     help="[--sat_length] pas de longueur de saturation à moins de R m des obstacles (--ground), "
                          "transition linéaire jusqu'à 2R (érosion directe par le tourbillon contre le mur)")
@@ -196,6 +205,26 @@ parser.add_argument("--wind_net",       type=str,   default=None,
 parser.add_argument("--wind_net_arch",  type=str,   default="A2", help="[wind_net] architecture du réseau (A2, U)")
 parser.add_argument("--wind_net_lr",    type=float, default=1e-3, help="[wind_net] pas d'Adam des poids LoRA")
 parser.add_argument("--wind_net_rank",  type=int,   default=16,   help="[wind_net] rang LoRA (doit être celui du fichier)")
+parser.add_argument("--wind_net_prox",  type=float, default=0.0,
+                    help="[wind_net] poids mu du terme de proximité mu * ||v - v_prec||^2 ajouté à l'énergie pendant la "
+                         "ré-opt. LoRA (garde le vent près du précédent, comme l'optimiseur qui repart du vent précédent) ; 0 = sans")
+parser.add_argument("--wind_net_prox_front", type=float, default=-1.0,
+                    help="[wind_net] poids du rappel EN AMONT des bâtiments (x < bord amont du premier bloc) ; -1 = même que --wind_net_prox. "
+                         "0 = l'énergie seule décide devant les bâtiments, le rappel ne garde que le sillage")
+parser.add_argument("--flux_corr", type=int, default=0,
+                    help="[paper] xp Stable Fluids (--flux_stats) : ajoute au flux c*(<q(w)> - q(<w>)), correction turbulente fixe (transport_paper._apply_flux_corr)")
+parser.add_argument("--wind_net_dsmooth", type=float, default=0.0,
+                    help="[wind_net] écart-type (m) du lissage horizontal de chaque mise à jour du vent par le réseau (v - v_prec), 0 = aucun")
+parser.add_argument("--wind_net_residual", action="store_true",
+                    help="[wind_net] le réseau corrige le vent précédent : v = v_prec + (net(x) - net_debut(x)), net_debut = réseau au début "
+                         "de la ré-optimisation (même relief). Chaque ré-optimisation repart donc exactement du vent précédent, comme l'optimiseur d'énergie")
+parser.add_argument("--wind_net_hsmooth", type=float, default=0.0,
+                    help="[wind_net] écart-type (m) du lissage gaussien du relief vu par le réseau (0 = aucun ; >0 filtre les rides)")
+parser.add_argument("--wind_net_prox_decay", type=float, default=0.0,
+                    help="[wind_net_prox] mu décroît linéairement de --wind_net_prox à 0 entre le pas 0 et ce pas (0 = mu constant)")
+parser.add_argument("--wind_net_prox_ref", type=str, default="prev", choices=["prev", "init"],
+                    help="[wind_net_prox] vent de référence du terme de proximité : prev = vent précédent (défaut), "
+                         "init = vent du réseau au premier appel (copie Stable Fluids)")
 parser.add_argument("--inflow_profile_ckpt", type=str, default=None,
                     help="[wind_bc inflow/profile] Profil de vent entrant = moyenne par couche de u dans ce checkpoint "
                          "(run périodique convergé, mêmes res_z/z_stretch) au lieu du profil log théorique. Défaut : comme avant")
@@ -280,6 +309,22 @@ def _advection_gradient(vel, boundaries_conditions, fractions):
     return (vel - v_adv) / dt
 
 
+def _record_curve(rows, n_iter):
+    """[enregistrement systématique] écrit E et |grad| (toutes les 10 it.) de chaque optimisation du vent
+    dans results/sand_height_<xp>/wind_curve.csv : pas, n_iter, it, E, grad_norm. Ne change pas le calcul."""
+    if not rows:
+        return
+    path = os.path.join(globals().get("out_dir", "."), "wind_curve.csv")
+    new = not os.path.exists(path)
+    vals = torch.stack([torch.stack([e, g]) for _, e, g in rows]).cpu().tolist()
+    with open(path, "a") as f:
+        if new:
+            f.write("step,n_iter,it,E,grad_norm\n")
+        st = globals().get("step", 0)
+        for (i, _, _), (e, g) in zip(rows, vals):
+            f.write(f"{st},{n_iter},{i},{e:.8g},{g:.8g}\n")
+
+
 def opti_vel(vel_init, boundaries_conditions, fractions,
              nu, lambda_p, alpha_adv, n_iter, lr,
              log_every=500, save_every=0, save_fn=None):
@@ -293,6 +338,7 @@ def opti_vel(vel_init, boundaries_conditions, fractions,
     vel[solid_mask] = 0.0
     vel = vel.requires_grad_(True)
     optimizer = torch.optim.Adam([vel], lr=lr)
+    _rows = []
 
     for i in range(n_iter):
         optimizer.zero_grad()
@@ -307,6 +353,8 @@ def opti_vel(vel_init, boundaries_conditions, fractions,
                 adv_grad = _advection_gradient(vel.detach(), boundaries_conditions, fractions)
                 vel.grad = vel.grad + alpha_adv * adv_grad
 
+        if i % 10 == 0 or i == n_iter - 1:
+            _rows.append((i, e.detach(), vel.grad.detach().norm()))
         optimizer.step()
         with torch.no_grad():
             vel[solid_mask] = 0.0
@@ -316,6 +364,7 @@ def opti_vel(vel_init, boundaries_conditions, fractions,
         if save_every and save_fn and i % save_every == 0:
             save_fn(vel.detach(), i)
 
+    _record_curve(_rows, n_iter)
     return vel.detach()
 
 
@@ -327,6 +376,7 @@ def opti_vel_deformed(vel_init, grid, nu, lambda_p, alpha_adv, n_iter, lr,
     """
     vel = vel_init.detach().clone().requires_grad_(True)
     optimizer = torch.optim.Adam([vel], lr=lr)
+    _rows = []
 
     for i in range(n_iter):
         optimizer.zero_grad()
@@ -338,6 +388,8 @@ def opti_vel_deformed(vel_init, grid, nu, lambda_p, alpha_adv, n_iter, lr,
             with torch.no_grad():
                 vel.grad = vel.grad + alpha_adv * grid.advection_grad(vel.detach(), volume_weight)
 
+        if i % 10 == 0 or i == n_iter - 1:
+            _rows.append((i, e.detach(), vel.grad.detach().norm()))
         optimizer.step()
 
         if log_every and i % log_every == 0:
@@ -345,6 +397,7 @@ def opti_vel_deformed(vel_init, grid, nu, lambda_p, alpha_adv, n_iter, lr,
         if save_every and save_fn and i % save_every == 0:
             save_fn(vel.detach(), i)
 
+    _record_curve(_rows, n_iter)
     return vel.detach()
 
 
@@ -489,6 +542,13 @@ if args.mixing_z0 > 0 and (not deformed or args.wind_bc not in ("profile", "peri
 if args.wind_bc in ("periodic", "periodic_xy") and (not deformed or args.sand_inflow != "periodic"):
     parser.error("--wind_bc periodic nécessite --grid deformed --sand_inflow periodic")
 paper    = args.transport == "paper"
+if args.flux_corr:
+    _fs = torch.load(os.path.join(_HERE, "results", f"sand_height_{args.flux_corr}", "flux_stats.pt"), map_location="cpu")
+    _n = ground_heights_np.shape[0]
+    _w, _q = _fs["w"][..., -_n:, -_n:].float(), _fs["q"][..., -_n:, -_n:].float()
+    _qa = (_w ** 2).sum(0, keepdim=True) * _w
+    transport_paper.FLUX_CORR = ((_q - _qa).to(device), _qa.to(device), os.path.join(out_dir, "flux_corr_check.pt"))
+    print(f"flux_corr = xp{args.flux_corr} flux_stats ({_fs['K']} pas), forme {tuple(_w.shape)}")
 eps_cells = args.epsilon / m          # [paper] epsilon en cellules
 
 print(f"grid      = {args.grid}"
@@ -649,6 +709,7 @@ def make_grid(ground_h, sand_h):
     """[deformed] Grille qui épouse ground_h + sand_h (non paddés)."""
     g = SigmaGrid(ground_h + sand_h, res_z, top, inflow_speed, args.wind_bc, stretch=args.z_stretch)
     g.h_in = ground_h + sand_h                                   # [--wind_net] relief vu par le réseau
+    g.ground_in = ground_h                                       # [--wind_net_hsmooth] seul le sable est lissé
     if args.mixing_z0 > 0:
         # longueur de mélange : nu(d) = nu (d + z0) / l_ref, l_ref = demi-hauteur libre initiale (fixe)
         g.set_mixing_length(args.mixing_z0 / m, mixing_lref,
@@ -862,20 +923,69 @@ if args.wind_net is not None:
 wind_time = 0.0                                                  # temps cumulé de ré-optimisation du vent (s)
 
 
+_net_called = False   # [--wind_net_residual]
+_v_anchor = None   # [--wind_net_prox_ref init] vent du réseau au premier appel
+_gx = np.nonzero((ground_heights_np > 0).any(axis=0))[0]   # colonnes (x, sens du vent) occupées par un bâtiment
+_x_front = int(_gx.min()) if len(_gx) else 0                  # [--wind_net_prox_front] bord amont du premier bloc
+
+
 def reopti_net(vel, n_iter):
     """[--wind_net] n_iter pas d'Adam sur les poids LoRA ; énergie identique à opti_vel_deformed."""
-    x = _NB.raw_input(grid.h_in.to(torch.float32), "normals")
+    global _v_anchor
+    h = grid.h_in.to(torch.float32)
+    if args.wind_net_hsmooth > 0:   # gaussienne séparable sur le SABLE seul (blocs intacts), bords répliqués
+        g0 = grid.ground_in.to(torch.float32); h = h - g0
+        sg = args.wind_net_hsmooth / m; r = int(3 * sg) + 1
+        k = torch.exp(-0.5 * (torch.arange(-r, r + 1, device=h.device, dtype=h.dtype) / sg) ** 2); k = k / k.sum()
+        hh = torch.nn.functional.pad(h[None, None], (r, r, r, r), mode="replicate")
+        hh = torch.nn.functional.conv2d(hh, k.view(1, 1, 1, -1)); h = torch.nn.functional.conv2d(hh, k.view(1, 1, -1, 1))[0, 0] + g0
+    x = _NB.raw_input(h, "normals")
+    v_prev = vel.detach()
+    if args.wind_net_prox_ref == "init":
+        if _v_anchor is None:
+            with torch.no_grad():
+                _v_anchor = wind_net(x, grid).detach()
+        v_prev = _v_anchor
+    global _net_called
+    _first_call = not _net_called
+    if args.wind_net_residual:
+        with torch.no_grad():   # 1er appel : vent initial = copie Stable Fluids du réseau (v_base = 0)
+            v_base = vel.detach() - wind_net(x, grid) if _net_called else torch.zeros_like(vel)   # v = v_prec + net(x) - net_debut(x)
+    _net_called = True
+    mu = args.wind_net_prox
+    if args.wind_net_prox_decay > 0:   # [--wind_net_prox_decay] mu(t) = mu0 * max(0, 1 - pas / T)
+        mu = mu * max(0.0, 1.0 - globals().get("step", 0) / args.wind_net_prox_decay)
+        print(f"  [prox] pas {globals().get('step', 0)} : mu = {mu:.3f}", flush=True)
     for _ in range(n_iter):
         v = wind_net(x, grid)
+        if args.wind_net_residual:
+            v = v + v_base
         e = grid.energy(*grid.fields(v), nu_wind, lambda_p, args.volume_weight)
+        if mu > 0 and v.shape == v_prev.shape:
+            if args.wind_net_prox_front >= 0:   # rappel différent en amont des bâtiments
+                w = torch.full((v.shape[-1],), mu, device=v.device, dtype=v.dtype)
+                w[:_x_front] = args.wind_net_prox_front
+                e = e + (w * (v - v_prev) ** 2).sum()
+            else:
+                e = e + mu * ((v - v_prev) ** 2).sum()
         adv = alpha_adv * grid.advection_grad(v.detach(), args.volume_weight)
         wind_net_opt.zero_grad()
         (e + (adv * v).sum()).backward()
         wind_net_opt.step()
     with torch.no_grad():
         v = wind_net(x, grid)
+        if args.wind_net_residual:
+            v = v + v_base
     if v.shape != vel.shape:
         raise ValueError(f"--wind_net : vent du réseau {tuple(v.shape)}, attendu {tuple(vel.shape)}")
+    if args.wind_net_dsmooth > 0 and not _first_call:
+        with torch.no_grad():   # lissage horizontal (gaussienne séparable, bords répliqués) de la mise à jour v - v_prec
+            dv = v - vel.detach(); sh = dv.shape
+            sg = args.wind_net_dsmooth / m; r = int(3 * sg) + 1
+            k = torch.exp(-0.5 * (torch.arange(-r, r + 1, device=v.device, dtype=v.dtype) / sg) ** 2); k = k / k.sum()
+            d = torch.nn.functional.pad(dv.reshape(-1, 1, sh[-2], sh[-1]), (r, r, r, r), mode="replicate")
+            d = torch.nn.functional.conv2d(torch.nn.functional.conv2d(d, k.view(1, 1, 1, -1)), k.view(1, 1, -1, 1))
+            v = vel.detach() + d.reshape(sh)
     return v.detach()
 
 
@@ -953,6 +1063,7 @@ for step in range(start_step, total_steps):
             wind2D = make_wind2d(vel, boundaries_conditions, ground_heights, sand_heights)
 
         if step == start_erosion_frame:
+            torch.save(wind2D.detach().cpu(), os.path.join(out_dir, "wind2D_start.pt"))
             print(f"  [debug] wind2D max={wind2D.abs().max().item():.4f}  "
                   f"mean={wind2D.abs().mean().item():.4f}")
 
@@ -966,6 +1077,7 @@ for step in range(start_step, total_steps):
                 sand_heights, wind2D, dt_salt, v_xp * args.ustar_scale, m, surface,
                 periodic=args.sand_inflow == "periodic", slope_mu=args.slope_mu, slope_vector=args.slope_vector,
                 shadow_cells=int(round(args.shadow_radius / m)), outflow_x=args.sand_outflow,
+                sat_vector=args.sat_vector,
                 sat_cells=sat_field, ustar_t=args.ustar_threshold,
             )
             if args.sand_outflow:
@@ -1021,6 +1133,15 @@ for step in range(start_step, total_steps):
         if step % 10 == 0:
             print(f"  Step {step:4d} | warming up wind...")
 
+    if (args.save_wind_every and step % args.save_wind_every == 0) or \
+            str(step) in [t.strip() for t in args.save_wind_steps.split(",") if t.strip()]:
+        # [--save_wind_every / --save_wind_steps] vent 3D brut (rangement de SigmaGrid) + surface sol + sable
+        torch.save({"step": step, "vel": vel.detach().half().cpu(),
+                    "surface": torch.as_tensor(ground_heights_np) + sand_heights.detach().float().cpu().reshape(ground_heights_np.shape),
+                    "ground": torch.as_tensor(ground_heights_np),
+                    "top": top, "res_z": res_z, "stretch": args.z_stretch, "wind_bc": args.wind_bc,
+                    "inflow_speed": inflow_speed, "cell_m": m},
+                   os.path.join(out_dir, f"wind3d_{step:05d}.pt"))
     if step % save_every == 0:
         sh_np = sand_heights.detach().cpu().numpy()
 

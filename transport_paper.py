@@ -177,8 +177,100 @@ def _saturate(Qs, a, dim, periodic):
     return Q
 
 
+def _saturate_vector(Qsx, Qsy, a):
+    """
+    [--sat_vector] Longueur de saturation le long de la direction du flux (forme vectorielle de
+    Q + L_sat dQ/ds = Q_s, s = abscisse le long du flux), au lieu de chaque composante le long de
+    son axe (_saturate). Même schéma amont : (1 + a) Q = Q_s + a Q_amont, le point amont étant à
+    une cellule en arrière le long de ê = Q_s / |Q_s| (interpolation bilinéaire). Le flux amont
+    n'est gardé que s'il va dans le même sens (Q_amont . ê > 0), sinon il repart de 0. Hors du
+    domaine : flux amont = flux saturé. Se réduit à _saturate quand le flux est aligné sur x.
+    Qsx (H, W+1) faces x, Qsy (H+1, W) faces y ; a = L_sat / dx (scalaire).
+    """
+    F = torch.nn.functional
+    H, W1 = Qsx.shape
+    W = W1 - 1
+
+    def qy_at_x(Qy):        # Qy aux faces x : moyenne des 4 faces y voisines (bords répliqués)
+        p = F.pad(Qy[None, None], (1, 1, 0, 0), mode="replicate")[0, 0]          # (H+1, W+2)
+        return 0.25 * (p[:-1, :-1] + p[:-1, 1:] + p[1:, :-1] + p[1:, 1:])       # (H, W+1)
+
+    def qx_at_y(Qx):        # Qx aux faces y
+        p = F.pad(Qx[None, None], (0, 0, 1, 1), mode="replicate")[0, 0]          # (H+2, W+1)
+        return 0.25 * (p[:-1, :-1] + p[:-1, 1:] + p[1:, :-1] + p[1:, 1:])       # (H+1, W)
+
+    def upstream_grid(ex, ey):
+        n_r, n_c = ex.shape
+        r = torch.arange(n_r, device=ex.device, dtype=ex.dtype)[:, None] - ey
+        c = torch.arange(n_c, device=ex.device, dtype=ex.dtype)[None, :] - ex
+        inside = (r >= 0) & (r <= n_r - 1) & (c >= 0) & (c <= n_c - 1)
+        g = torch.stack([c / max(n_c - 1, 1) * 2 - 1, r / max(n_r - 1, 1) * 2 - 1], -1)[None]
+        return g, inside
+
+    def sample(f, g):
+        return F.grid_sample(f[None, None], g, mode="bilinear", align_corners=True)[0, 0]
+
+    # directions fixes, données par le flux saturé
+    vx = torch.stack([Qsx, qy_at_x(Qsy)]); nx_ = vx.norm(dim=0) + 1e-20
+    vy = torch.stack([qx_at_y(Qsx), Qsy]); ny_ = vy.norm(dim=0) + 1e-20
+    exx, eyx = vx[0] / nx_, vx[1] / nx_
+    exy, eyy = vy[0] / ny_, vy[1] / ny_
+    gx, in_x = upstream_grid(exx, eyx)
+    gy, in_y = upstream_grid(exy, eyy)
+    Qx, Qy = Qsx.clone(), Qsy.clone()
+    for _ in range(int(math.ceil(6 * (1 + a)))):
+        Qyx, Qxy = qy_at_x(Qy), qx_at_y(Qx)
+        ux, uyx = sample(Qx, gx), sample(Qyx, gx)              # flux amont vu des faces x
+        uxy, uy = sample(Qxy, gy), sample(Qy, gy)              # flux amont vu des faces y
+        keep_x = in_x & (ux * exx + uyx * eyx > 0)
+        keep_y = in_y & (uxy * exy + uy * eyy > 0)
+        up_x = torch.where(in_x, torch.where(keep_x, ux, torch.zeros_like(ux)), Qsx)
+        up_y = torch.where(in_y, torch.where(keep_y, uy, torch.zeros_like(uy)), Qsy)
+        Qx = (Qsx + a * up_x) / (1 + a)
+        Qy = (Qsy + a * up_y) / (1 + a)
+    return Qx, Qy
+
+
+# --flux_corr : correction turbulente du flux tirée de Stable Fluids (simulation_stable_fluids.py --flux_stats).
+# FLUX_CORR = (dq, qa, check_path) avec dq = <q(w)> - q(<w>) et qa = q(<w>), (2, H, W) aux centres, q = |w|^2 w.
+# Au premier appel : c = moindres carrés de Q_paper (faces x) sur qa (faces x), puis Q += c * dq (faces), fixe ensuite.
+FLUX_CORR = None
+_corr_faces = None
+
+
+def _to_faces(a):
+    """(2, H, W) aux centres -> (H, W+1) faces x, (H+1, W) faces y (bords répliqués)."""
+    ax = torch.nn.functional.pad(a[0][None, None], (1, 1, 0, 0), mode="replicate")[0, 0]
+    ay = torch.nn.functional.pad(a[1][None, None], (0, 0, 1, 1), mode="replicate")[0, 0]
+    return 0.5 * (ax[:, :-1] + ax[:, 1:]), 0.5 * (ay[:-1] + ay[1:])
+
+
+def _apply_flux_corr(Qx, Qy):
+    global _corr_faces
+    if _corr_faces is None:
+        dq, qa, check_path = FLUX_CORR
+        qax, qay = _to_faces(qa)
+        dqx, dqy = _to_faces(dq)
+        mask = Qx != 0
+        c = ((Qx * qax)[mask].sum() / ((qax * qax)[mask].sum() + 1e-30)).item()
+        r = torch.corrcoef(torch.stack([Qx[mask], qax[mask]]))[0, 1].item()
+        print(f"  [flux_corr] c = {c:.4e}  corr(Q_paper, q(<w>)) = {r:.3f}")
+        # correction ancrée sur la cible : au premier appel Q + corr = c * <q(w)> (carte B) exactement,
+        # ensuite Q(t) + corr suit les changements du vent LoRA
+        _corr_faces = (c * (qax + dqx) - Qx, c * (qay + dqy) - Qy)
+        dqx, dqy = _corr_faces[0] / c, _corr_faces[1] / c
+        if check_path:
+            def div(fx, fy): return (fx[:, 1:] - fx[:, :-1]) + (fy[1:] - fy[:-1])
+            torch.save({"c": c, "r": r, "dep_paper": -div(Qx, Qy).cpu(),
+                        "dep_corr": -div(Qx + c * dqx, Qy + c * dqy).cpu(),
+                        "dep_A": -div(c * qax, c * qay).cpu(),
+                        "dep_B": -div(c * (qax + dqx), c * (qay + dqy)).cpu()}, check_path)
+    return Qx + _corr_faces[0], Qy + _corr_faces[1]
+
+
 def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, periodic=False, slope_mu=0.0,
-                       slope_vector=False, shadow_cells=0, outflow_x=False, sat_cells=0.0, ustar_t=0.0):
+                       slope_vector=False, shadow_cells=0, outflow_x=False, sat_cells=0.0, ustar_t=0.0,
+                       sat_vector=False):
     """
     sand_heights, surface : paddés (H+2, W+2).
     Renvoie (sand_heights (H, W), div Q, out_xplus (H,)) où out_xplus est la hauteur
@@ -201,6 +293,8 @@ def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, period
     # Eq. 2 : Q = k_s |u*|^2 u*  (composante horizontale sur chaque face)
     Qx = K_S * (sx_x ** 2 + sy_x ** 2 + sz_x ** 2) * sx_x      # (H, W+1)
     Qy = K_S * (sx_y ** 2 + sy_y ** 2 + sz_y ** 2) * sy_y      # (H+1, W)
+    if FLUX_CORR is not None:
+        Qx, Qy = _apply_flux_corr(Qx, Qy)
     if ustar_t > 0:
         Qx = Qx * (1 - ustar_t ** 2 / (sx_x ** 2 + sy_x ** 2 + sz_x ** 2 + 1e-12)).clamp(min=0)
         Qy = Qy * (1 - ustar_t ** 2 / (sx_y ** 2 + sy_y ** 2 + sz_y ** 2 + 1e-12)).clamp(min=0)
@@ -236,8 +330,11 @@ def erosion_deposition(sand_heights, wind2D, dt_salt, v_real, m, surface, period
             ap = torch.nn.functional.pad(sat_cells[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
             a_x = 0.5 * (ap[1:-1, :-1] + ap[1:-1, 1:])
             a_y = 0.5 * (ap[:-1, 1:-1] + ap[1:, 1:-1])
-        Qx = _saturate(Qx, a_x, 1, periodic)
-        Qy = _saturate(Qy, a_y, 0, periodic)
+        if sat_vector and not periodic and not torch.is_tensor(sat_cells):
+            Qx, Qy = _saturate_vector(Qx, Qy, float(sat_cells))      # [--sat_vector] le long du flux
+        else:
+            Qx = _saturate(Qx, a_x, 1, periodic)
+            Qy = _saturate(Qy, a_y, 0, periodic)
     if periodic:
         Qx = torch.cat([Qx[:, -1:], Qx[:, 1:]], dim=1)
         Qy = torch.cat([Qy[-1:], Qy[1:]], dim=0)

@@ -33,6 +33,11 @@ parser.add_argument("--domain_size",   type=float, default=10.0)
 parser.add_argument("--avg_last",      type=str,   default=None,
                     help="Liste K1,K2,... : sauve aussi vel_avg<K>.pt = vent moyenné sur les K derniers pas (vent "
                          "instationnaire -> moyenne en temps). Défaut : comme avant (vel_final.pt = dernier pas seulement)")
+parser.add_argument("--flux_stats",    type=int,   default=0,
+                    help="K>0 : sauve flux_stats.pt = moyennes sur les K derniers pas du vent au sol w (wind2D) et du flux "
+                         "instantané q = |w|^2 w (moyenne des flux, pas flux du vent moyen). Défaut 0 : rien")
+parser.add_argument("--visc_scale",    type=float, default=1.0,
+                    help="facteur sur la viscosité nu (défaut 1 = inchangé)")
 parser.add_argument("--wind_only",     action="store_true",
                     help="Pas d'érosion : vent seul (sauve vel_final.pt)")
 parser.add_argument("--inflow_sand_height", type=float, default=0.0,
@@ -117,7 +122,7 @@ ground_heights = torch.tensor(ground_heights_np, dtype=dtype, device=device)
 
 # Facteurs physiques (mêmes calculs que simu.py)
 v_xp     = 5.0
-nu       = 15e-6 * res_x / (v_xp * domain_size)
+nu       = 15e-6 * res_x / (v_xp * domain_size) * args.visc_scale
 dt_salt  = dt_salt_base * (res_x / domain_size) ** 2
 m        = domain_size / res_x
 
@@ -168,6 +173,7 @@ os.makedirs(out_dir, exist_ok=True)
 # -- Boucle de simulation principale ------------------------------------------
 avg_ks = sorted(int(k) for k in args.avg_last.split(",")) if args.avg_last else []
 avg_acc = {k: None for k in avg_ks}
+fs_w = fs_q = fs_q2 = None   # [--flux_stats]
 for step in range(total_steps):
 
     # --- Fractions de fluide (level-set) -------------------------------------
@@ -307,6 +313,13 @@ for step in range(total_steps):
         plt.savefig(os.path.join(out_dir, f"xz_stream_{step:05d}.png"), dpi=80)
         plt.close(fig2)
 
+    if args.flux_stats and step >= total_steps - args.flux_stats:   # [--flux_stats] moyenne de w et de |w|^2 w
+        _w = wind2D.detach()[:2]
+        _q = (_w ** 2).sum(0, keepdim=True) * _w
+        fs_w = _w.clone() if fs_w is None else fs_w + _w
+        fs_q = _q.clone() if fs_q is None else fs_q + _q
+        fs_q2 = (_w ** 2).sum(0).clone() if fs_q2 is None else fs_q2 + (_w ** 2).sum(0)
+
     for k in avg_ks:                                   # [--avg_last] somme du vent sur les k derniers pas
         if step >= total_steps - k:
             avg_acc[k] = vel.detach().clone() if avg_acc[k] is None else avg_acc[k] + vel.detach()
@@ -317,5 +330,8 @@ for step in range(total_steps):
 torch.save({"vel": vel.detach().cpu(), "sand": sand_heights.detach().cpu()}, os.path.join(out_dir, "vel_final.pt"))
 for k in avg_ks:
     torch.save({"vel": (avg_acc[k] / k).cpu(), "sand": sand_heights.detach().cpu()}, os.path.join(out_dir, f"vel_avg{k}.pt"))
+if args.flux_stats:
+    K = args.flux_stats
+    torch.save({"w": (fs_w / K).cpu(), "q": (fs_q / K).cpu(), "w2": (fs_q2 / K).cpu(), "K": K}, os.path.join(out_dir, "flux_stats.pt"))
 print("Simulation terminée.")
 print(f"Résultats sauvegardés dans : {out_dir}")
